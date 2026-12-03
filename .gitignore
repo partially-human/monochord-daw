@@ -1,0 +1,58 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Testing & Coverage
+.coverage
+htmlcov/
+.pytest_cache/
+test-automation/
+
+# Local maintainer instructions & scratch prompts
+AGENTS.local.md
+CLAUDE.local.md
+GEMINI.md
+*_prompt.txt
+
+# Rendered & backup outputs
+_backups/
+render/
+stems/
+
+# Audio outputs
+*.wav
+*.aiff
+*.flac
+!monochord/samples/*.wav
+!samples/**/*.wav
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*~
