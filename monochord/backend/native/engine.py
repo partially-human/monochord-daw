@@ -3516,6 +3516,7 @@ class NativeSynthBackend(AudioBackend):
         stem_sources: Optional[List[str]] = None,
         on_stem_block: Optional[Callable[[str, bytes], None]] = None,
         bus_stems: bool = False,
+        collect_stem_stats: bool = True,
     ) -> Iterator[bytes]:
         """Yields interleaved 16-bit little-endian stereo PCM in blocks of block_frames.
 
@@ -4349,9 +4350,10 @@ class NativeSynthBackend(AudioBackend):
         exporting_stems = bool(on_stem_block is not None or stem_sources)
         stems_active = bool(
             exporting_stems
-            or len(all_thread_stems) > 1
-            or bus_stems
-            or bus_stem_names
+            or (
+                collect_stem_stats
+                and (len(all_thread_stems) > 1 or bus_stems or bus_stem_names)
+            )
         )
 
         if stems_active:
@@ -6398,6 +6400,7 @@ class NativeSynthBackend(AudioBackend):
         to_seconds: Optional[float] = None,
         stem_targets: Optional[Dict[str, str]] = None,
         bus_stems: bool = False,
+        collect_stem_stats: bool = True,
     ) -> None:
         """Renders all scheduled audio events to a 16-bit WAV file (stereo or 1-channel mono per `self.channels`), block by block."""
         dirname = os.path.dirname(filename)
@@ -6445,6 +6448,7 @@ class NativeSynthBackend(AudioBackend):
                     stem_sources=list(stem_targets.keys()) if stem_targets else None,
                     on_stem_block=_write_stem_block if stem_targets else None,
                     bus_stems=bus_stems,
+                    collect_stem_stats=collect_stem_stats,
                 ):
                     master_wf.writeframes(block)
             tl_sec = self._compute_timeline_seconds(

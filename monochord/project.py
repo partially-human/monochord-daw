@@ -31,7 +31,7 @@ from monochord.core.samples import (
 
 AUDIO_EXTENSIONS = {".wav", ".flac", ".ogg", ".mp3"}
 MIDI_EXTENSIONS = {".mid", ".midi"}
-_SKIP_DIRS = {"render", "stems", "_backups", "test-automation", ".git", ".venv", "__pycache__"}
+_SKIP_DIRS = {"render", "stems", "_backups", "_suggestions", "test-automation", ".git", ".venv", "__pycache__"}
 _PROJECT_MARKERS = ("song.py", "AGENTS.md")
 
 

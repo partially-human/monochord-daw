@@ -1,4 +1,4 @@
-"""Command line entry point: `monochord run|play|check|render|compare|stitch|inspect|api|guide|init|doctor|demo|audition`."""
+"""Command line entry point: `monochord run|play|suggest|check|render|compare|stitch|inspect|api|guide|init|doctor|demo|audition`."""
 
 import argparse
 import contextlib
@@ -44,7 +44,275 @@ def get_version_string() -> str:
     return f"monochord {__version__} ({np_info})"
 
 
+def _run_suggest_cli(tokens: List[str]) -> int:
+    """Parses and executes `monochord suggest [target | render | status | clear]`."""
+    from monochord.suggest import (
+        clear_suggestions,
+        format_suggest_clear_report,
+        format_suggest_render_report,
+        format_suggest_status_report,
+        get_suggestions_status,
+        render_suggestions,
+        resolve_render_cli_args,
+        run_suggest_app,
+    )
+
+    subcmd: Optional[str] = None
+    sub_tokens: List[str] = list(tokens)
+    has_start_flag = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "--start":
+            has_start_flag = True
+            i += 2
+            continue
+        if tok.startswith("--start="):
+            has_start_flag = True
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if tok in ("render", "status", "clear") and not has_start_flag:
+            subcmd = tok
+            sub_tokens = tokens[:i] + tokens[i + 1 :]
+        break
+
+    if subcmd == "render":
+        r_parser = argparse.ArgumentParser(
+            prog="monochord suggest render",
+            description="Validate and fast-render suggestion excerpt clips and diffs under _suggestions/",
+        )
+        r_parser.add_argument(
+            "pos",
+            nargs="*",
+            default=[],
+            metavar="TARGET_OR_ID",
+            help="optional target directory/script and/or suggestion ID (e.g. [target] [id])",
+        )
+        r_parser.add_argument(
+            "--all",
+            action="store_true",
+            help="render all suggestions in _suggestions/ (default when no ID is given)",
+        )
+        r_parser.add_argument(
+            "--render-baseline",
+            action="store_true",
+            help="render baseline WAV first if render/song.wav does not exist yet",
+        )
+        r_parser.add_argument(
+            "--json",
+            action="store_true",
+            help="machine-readable JSON report",
+        )
+        r_args = r_parser.parse_args(sub_tokens)
+        try:
+            target_arg, sug_id, eff_all = resolve_render_cli_args(
+                r_args.pos, render_all=bool(r_args.all)
+            )
+            report = render_suggestions(
+                target=target_arg,
+                suggestion_id=sug_id,
+                render_all=eff_all,
+                render_baseline=bool(r_args.render_baseline),
+            )
+        except FileNotFoundError as err:
+            if r_args.json:
+                print(
+                    _json_dumps(
+                        {
+                            "ok": False,
+                            "error": str(err),
+                            "errors": [{"id": None, "type": "FileNotFoundError", "message": str(err)}],
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"monochord suggest render: {err}", file=sys.stderr)
+            return 2
+        except (ValueError, TypeError, RuntimeError, OSError) as err:
+            if r_args.json:
+                print(
+                    _json_dumps(
+                        {
+                            "ok": False,
+                            "error": str(err),
+                            "errors": [{"id": None, "type": type(err).__name__, "message": str(err)}],
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"monochord suggest render: {err}", file=sys.stderr)
+            return 1
+
+        if r_args.json:
+            print(_json_dumps(report, indent=2))
+        else:
+            print(format_suggest_render_report(report))
+        return 0 if report.get("ok") else 1
+
+    if subcmd == "status":
+        s_parser = argparse.ArgumentParser(
+            prog="monochord suggest status",
+            description="Show all suggestions merged with _suggestions/decisions.json and staleness checks",
+        )
+        s_parser.add_argument(
+            "target",
+            nargs="?",
+            default=".",
+            help="project/movement directory or .py script (default: .)",
+        )
+        s_parser.add_argument(
+            "--json",
+            action="store_true",
+            help="machine-readable JSON status report",
+        )
+        s_args = s_parser.parse_args(sub_tokens)
+        try:
+            report = get_suggestions_status(target=s_args.target)
+        except FileNotFoundError as err:
+            if s_args.json:
+                print(
+                    _json_dumps(
+                        {
+                            "ok": False,
+                            "error": str(err),
+                            "errors": [{"id": None, "type": "FileNotFoundError", "message": str(err)}],
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"monochord suggest status: {err}", file=sys.stderr)
+            return 2
+        except (ValueError, TypeError, RuntimeError, OSError) as err:
+            if s_args.json:
+                print(
+                    _json_dumps(
+                        {
+                            "ok": False,
+                            "error": str(err),
+                            "errors": [{"id": None, "type": type(err).__name__, "message": str(err)}],
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"monochord suggest status: {err}", file=sys.stderr)
+            return 1
+
+        if s_args.json:
+            print(_json_dumps(report, indent=2))
+        else:
+            print(format_suggest_status_report(report))
+        return 0
+
+    if subcmd == "clear":
+        c_parser = argparse.ArgumentParser(
+            prog="monochord suggest clear",
+            description="Delete _suggestions/ directory for a project or movement script",
+        )
+        c_parser.add_argument(
+            "target",
+            nargs="?",
+            default=".",
+            help="project/movement directory or .py script (default: .)",
+        )
+        c_parser.add_argument(
+            "--json",
+            action="store_true",
+            help="machine-readable JSON output",
+        )
+        c_args = c_parser.parse_args(sub_tokens)
+        try:
+            report = clear_suggestions(target=c_args.target)
+        except FileNotFoundError as err:
+            if c_args.json:
+                print(
+                    _json_dumps(
+                        {
+                            "ok": False,
+                            "error": str(err),
+                            "errors": [{"id": None, "type": "FileNotFoundError", "message": str(err)}],
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"monochord suggest clear: {err}", file=sys.stderr)
+            return 2
+        except (ValueError, TypeError, RuntimeError, OSError) as err:
+            if c_args.json:
+                print(
+                    _json_dumps(
+                        {
+                            "ok": False,
+                            "error": str(err),
+                            "errors": [{"id": None, "type": type(err).__name__, "message": str(err)}],
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"monochord suggest clear: {err}", file=sys.stderr)
+            return 1
+
+        if c_args.json:
+            print(_json_dumps(report, indent=2))
+        else:
+            print(format_suggest_clear_report(report))
+        return 0
+
+    g_parser = argparse.ArgumentParser(
+        prog="monochord suggest",
+        description=(
+            "Open interactive A/B suggestion review player, or manage _suggestions/ via "
+            "'monochord suggest render|status|clear'."
+        ),
+    )
+    g_parser.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="project/movement folder or .py script (default: .); or subcommand: render | status | clear",
+    )
+    g_parser.add_argument(
+        "--start",
+        type=float,
+        default=0.0,
+        help="initial playback position in seconds (default: 0.0)",
+    )
+    g_parser.add_argument(
+        "-w",
+        "--windowed",
+        action="store_true",
+        help="open in a resizable desktop window instead of full-screen mode (F11 toggles)",
+    )
+    g_args = g_parser.parse_args(sub_tokens)
+    try:
+        return run_suggest_app(
+            target=g_args.target,
+            start_seconds=g_args.start,
+            fullscreen=not getattr(g_args, "windowed", False),
+        )
+    except FileNotFoundError as err:
+        print(f"monochord suggest: {err}", file=sys.stderr)
+        return 2
+    except (ValueError, TypeError, RuntimeError, OSError) as err:
+        print(f"monochord suggest: {err}", file=sys.stderr)
+        return 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    eff_argv = list(argv) if argv is not None else sys.argv[1:]
+    if eff_argv and eff_argv[0] == "suggest":
+        return _run_suggest_cli(eff_argv[1:])
+
     parser = argparse.ArgumentParser(prog="monochord", description="Monochord, an agent-driven Linux DAW")
     parser.add_argument(
         "-v",
@@ -83,6 +351,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--windowed",
         action="store_true",
         help="open in a resizable desktop window instead of full-screen mode (F11 toggles)",
+    )
+
+    sub.add_parser(
+        "suggest",
+        help="interactive A/B suggestion review player and suggestion workspace CLI (render, status, clear)",
     )
 
     inspect_cmd = sub.add_parser(

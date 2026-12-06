@@ -8,7 +8,7 @@ Work in strict order: **`QUICKFIXES.md` first**, then **Priorities** top down. C
 
 Let the composing agent propose local `10–20 s` musical changes to an individual `song.py` without touching the live script or master `render/song.wav`, let the human listen to the full song and switch on the fly between original and suggestion in a decluttered `SDL2`/`Cairo` player, mark each suggestion accepted or rejected, and later tell the agent to *"implement the approved suggestions"*. Zero new DSL exports in `from monochord import *`.
 
-- **1.1: Suggestion workspace, fast excerpt render, diff analysis, and CLI (`monochord/suggest.py`, `monochord/cli.py`, `monochord/project.py`, `monochord/player.py`)**
+- **1.1 [Done]: Suggestion workspace, fast excerpt render, diff analysis, and CLI (`monochord/suggest.py`, `monochord/cli.py`, `monochord/project.py`, `monochord/player.py`)**
   - **Single-project scope:** `monochord suggest` accepts a standalone project directory or an individual `.py` script (including a single movement folder/script inside a larger project), and rejects stitched suites (`suite.wav` / multi-movement root without a target script) with an actionable error naming the movement scripts.
   - **Workspace hygiene:** Store all artifacts under `<script_dir>/_suggestions/`. Add `_suggestions` to `_SKIP_DIRS` in `monochord/project.py` so `monochord inspect` never indexes suggestion WAVs/scripts as project assets, and ensure `monochord play` audio-slot discovery ignores `_suggestions/`.
   - **Per-suggestion layout & schema:** Each proposal lives in `_suggestions/<id>/` (`s01_short_slug` ordering) with:

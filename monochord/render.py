@@ -151,11 +151,15 @@ class _Collector:
         clean: bool = False,
         from_beat: Optional[float] = None,
         to_beat: Optional[float] = None,
+        from_seconds: Optional[float] = None,
+        to_seconds: Optional[float] = None,
         section: Optional[str] = None,
         bus_stems: bool = False,
         midi: Optional[str] = None,
         no_midi: bool = False,
         mono: bool = False,
+        channels: Optional[int] = None,
+        sample_rate: Optional[int] = None,
         format: str = "pcm16",
     ):
         self.output = output
@@ -165,11 +169,15 @@ class _Collector:
         self.clean = clean
         self.from_beat = from_beat
         self.to_beat = to_beat
+        self.from_seconds = from_seconds
+        self.to_seconds = to_seconds
         self.section = section
         self.bus_stems = bus_stems
         self.midi = midi
         self.no_midi = no_midi
         self.mono = mono
+        self.channels = channels
+        self.sample_rate = sample_rate
         self.format = validate_audio_format(format)
         self.latest_progress: Optional[float] = None
         self.phase: str = "script"
@@ -207,7 +215,12 @@ class _Collector:
         self.phase = "audio rendering"
         try:
             backend = session.backend
-            eff_channels = 1 if self.mono else int(getattr(session, "channels", getattr(backend, "channels", 2)) or 2)
+            if self.sample_rate is not None and hasattr(backend, "sample_rate"):
+                backend.sample_rate = int(self.sample_rate)
+            if self.channels is not None:
+                eff_channels = int(self.channels)
+            else:
+                eff_channels = 1 if self.mono else int(getattr(session, "channels", getattr(backend, "channels", 2)) or 2)
             session.channels = eff_channels
             if hasattr(backend, "set_channels"):
                 backend.set_channels(eff_channels)
@@ -227,6 +240,11 @@ class _Collector:
                 sec_match = _resolve_section_match(getattr(session, "sections", []), self.section)
                 from_sec = float(sec_match.get("_start_seconds", sec_match["start_seconds"]))
                 to_sec = float(sec_match.get("_end_seconds", sec_match["end_seconds"]))
+            elif self.from_seconds is not None or self.to_seconds is not None:
+                if self.from_seconds is not None:
+                    from_sec = float(self.from_seconds)
+                if self.to_seconds is not None:
+                    to_sec = float(self.to_seconds)
             else:
                 def _b2s(b: float) -> float:
                     if hasattr(session.clock, "resolve_beat_to_seconds"):
@@ -563,7 +581,14 @@ class _Collector:
                 full_timeline_sec = max(float(clock_end or 0.0), sec_end, 0.0)
             else:
                 full_timeline_sec = float(full_timeline_sec)
-            if self.section is not None or self.from_beat is not None or self.to_beat is not None:
+            is_win_render = (
+                self.section is not None
+                or self.from_beat is not None
+                or self.to_beat is not None
+                or self.from_seconds is not None
+                or self.to_seconds is not None
+            )
+            if is_win_render:
                 if to_sec is not None:
                     timeline_end = max(0.0, float(to_sec) - float(from_sec))
                 else:
@@ -572,7 +597,6 @@ class _Collector:
                 timeline_end = full_timeline_sec
 
             fx_nodes = getattr(backend, "_fx_nodes", None) or getattr(backend, "fx_nodes", {})
-            is_win_render = self.section is not None or self.from_beat is not None or self.to_beat is not None
             est_full_dur = (
                 float(backend.duration_seconds)
                 if hasattr(backend, "duration_seconds")
@@ -677,9 +701,7 @@ class _Collector:
                 {
                     **track,
                     **mix_ctx,
-                    "_is_excerpt": bool(
-                        self.section is not None or self.from_beat is not None or self.to_beat is not None
-                    ),
+                    "_is_excerpt": bool(is_win_render),
                     "_loud_plateau_ratio": getattr(stats, "_loud_plateau_ratio", 0.0),
                     "_pre_downmix_stereo_correlation": (
                         getattr(backend, "pre_downmix_stereo_correlation", None)
@@ -730,6 +752,8 @@ def render_script(
     clean: bool = False,
     from_beat: Optional[float] = None,
     to_beat: Optional[float] = None,
+    from_seconds: Optional[float] = None,
+    to_seconds: Optional[float] = None,
     section: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
     audio_timeout: Optional[float] = None,
@@ -738,6 +762,8 @@ def render_script(
     no_midi: bool = False,
     no_backup: bool = False,
     mono: bool = False,
+    channels: Optional[int] = None,
+    sample_rate: Optional[int] = None,
     format: str = "pcm16",
 ) -> Dict[str, Any]:
     """Renders `script_path` and returns a report dict.
@@ -757,6 +783,28 @@ def render_script(
         raise TypeError(f"bus_stems must be a bool, got {type(bus_stems).__name__}: {bus_stems!r}")
     if bus_stems and (stems_dir is None or not str(stems_dir).strip()):
         raise ValueError("--bus-stems requires --stems <DIR> (bus_stems=True requires stems_dir)")
+    if from_seconds is not None:
+        if isinstance(from_seconds, bool) or not isinstance(from_seconds, (int, float)):
+            raise TypeError(f"from_seconds must be a finite non-negative number, got {type(from_seconds).__name__}")
+        if not math.isfinite(float(from_seconds)) or float(from_seconds) < 0.0:
+            raise ValueError(f"from_seconds must be >= 0.0, got {from_seconds!r}")
+    if to_seconds is not None:
+        if isinstance(to_seconds, bool) or not isinstance(to_seconds, (int, float)):
+            raise TypeError(f"to_seconds must be a finite positive number, got {type(to_seconds).__name__}")
+        if not math.isfinite(float(to_seconds)) or float(to_seconds) <= 0.0:
+            raise ValueError(f"to_seconds must be > 0.0, got {to_seconds!r}")
+    if from_seconds is not None and to_seconds is not None and float(to_seconds) <= float(from_seconds):
+        raise ValueError(f"to_seconds ({to_seconds}) must be greater than from_seconds ({from_seconds})")
+    if (from_seconds is not None or to_seconds is not None) and (
+        section is not None or from_beat is not None or to_beat is not None
+    ):
+        raise ValueError("from_seconds/to_seconds cannot be combined with section or from_beat/to_beat")
+    if channels is not None:
+        if isinstance(channels, bool) or not isinstance(channels, int) or channels not in (1, 2):
+            raise ValueError(f"channels must be 1 or 2, got {channels!r}")
+    if sample_rate is not None:
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate < 1000:
+            raise ValueError(f"sample_rate must be an integer >= 1000, got {sample_rate!r}")
     eff_format = validate_audio_format(format)
     script_path = os.path.abspath(script_path)
     report: Dict[str, Any] = {
@@ -801,11 +849,15 @@ def render_script(
         clean=clean,
         from_beat=from_beat,
         to_beat=to_beat,
+        from_seconds=from_seconds,
+        to_seconds=to_seconds,
         section=section,
         bus_stems=bus_stems,
         midi=midi,
         no_midi=no_midi,
         mono=mono,
+        channels=channels,
+        sample_rate=sample_rate,
         format=eff_format,
     )
 

@@ -290,7 +290,7 @@ def _discover_render_audio_slots(
     except OSError:
         root_entries = []
     for entry in root_entries:
-        if not entry.endswith(".py") or entry.startswith("_") or entry in _EXCLUDED_SUITE_SCRIPTS:
+        if not entry.endswith(".py") or entry.startswith((".", "_")) or entry in _EXCLUDED_SUITE_SCRIPTS:
             continue
         full_py = os.path.join(search_root, entry)
         if not os.path.isfile(full_py):
@@ -452,7 +452,7 @@ def _discover_suite_movements_from_dir(
     # Pattern B: Flat numbered/multiple scripts `<suite_dir>/<stem>.py` + `<suite_dir>/render/<stem>.wav`
     if not raw_pairs:
         for entry in entries:
-            if not entry.endswith(".py") or entry.startswith("_") or entry in _EXCLUDED_SUITE_SCRIPTS:
+            if not entry.endswith(".py") or entry.startswith((".", "_")) or entry in _EXCLUDED_SUITE_SCRIPTS:
                 continue
             py_path = os.path.join(abs_dir, entry)
             if not os.path.isfile(py_path):
@@ -727,7 +727,7 @@ def resolve_play_target(target: str = ".") -> PlayTarget:
         py_cands = [
             f
             for f in sorted(os.listdir(abs_target), key=_natural_sort_key)
-            if f.endswith(".py") and not f.startswith("_") and f not in _EXCLUDED_SUITE_SCRIPTS
+            if f.endswith(".py") and not f.startswith((".", "_")) and f not in _EXCLUDED_SUITE_SCRIPTS
             and os.path.isfile(os.path.join(abs_target, f))
         ]
         if len(py_cands) == 1:
@@ -1014,12 +1014,21 @@ class StemTrace:
         fn_start: int,
         fn_end: int,
         events: Sequence[StemEvent],
+        event_sigs: Optional[Sequence[Tuple[Any, ...]]] = None,
     ) -> None:
         self.name = name
         self.fn_name = fn_name
         self.fn_start = int(fn_start)
         self.fn_end = int(fn_end)
-        self.events: Tuple[StemEvent, ...] = tuple(sorted(events, key=lambda e: (e.t_on, e.line)))
+        if event_sigs is not None and len(event_sigs) == len(events):
+            paired = sorted(zip(events, event_sigs), key=lambda pair: (pair[0].t_on, pair[0].line))
+            self.events: Tuple[StemEvent, ...] = tuple(p[0] for p in paired)
+            self.event_sigs: Tuple[Tuple[Any, ...], ...] = tuple(p[1] for p in paired)
+        else:
+            self.events = tuple(sorted(events, key=lambda e: (e.t_on, e.line)))
+            self.event_sigs = tuple(
+                (round(e.t_on, 4), round(e.t_off, 4), round(e.amp, 4)) for e in self.events
+            )
         self._starts: Tuple[float, ...] = tuple(e.t_on for e in self.events)
         self._max_amp = max((e.amp for e in self.events), default=0.25) or 0.25
 
@@ -1104,6 +1113,7 @@ class MovementTrace:
     meter_map: TimelineMeterMap
     sections: Tuple[SectionMarker, ...]
     stems: Tuple[StemTrace, ...]
+    duration_seconds: float = 0.0
 
     def section_at(self, rel_sec: float) -> Optional[SectionMarker]:
         if not self.sections:
@@ -1465,12 +1475,34 @@ def _extract_sections(
     return tuple(all_secs)
 
 
-def trace_movement_script(
+def _canonical_sig_val(val: Any) -> Any:
+    """Converts event/FX parameter values into deterministic comparable tuples."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return round(val, 6) if math.isfinite(val) else str(val)
+    if isinstance(val, np.ndarray):
+        return tuple(_canonical_sig_val(x) for x in val.tolist())
+    if isinstance(val, dict):
+        return tuple(
+            (str(k), _canonical_sig_val(v))
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+            if str(k) != "_clock"
+        )
+    if isinstance(val, (list, tuple)):
+        return tuple(_canonical_sig_val(x) for x in val)
+    if isinstance(val, set):
+        return tuple(sorted(_canonical_sig_val(x) for x in val))
+    return re.sub(r" at 0x[0-9a-fA-F]+>", ">", repr(val))
+
+
+def _trace_movement_script_impl(
     script_path: str,
     fallback_duration: float = 0.0,
     timeout: float = DEFAULT_TIMEOUT,
-) -> MovementTrace:
-    """Executes `script_path` in real-engine dry-run mode and builds its `MovementTrace`."""
+    raise_on_error: bool = False,
+) -> Tuple[MovementTrace, Optional[Session]]:
+    """Internal implementation of `trace_movement_script` also returning the dry-run `Session`."""
     abs_script = os.path.abspath(script_path)
     with open(abs_script, "r", encoding="utf-8") as f:
         source = f.read()
@@ -1541,7 +1573,7 @@ def trace_movement_script(
             set_session(prev_local)
 
     with _TRACE_EXEC_LOCK:
-        run_script_in_thread(
+        ok, errors, _stdout = run_script_in_thread(
             abs_script,
             target_name="__monochord_play__",
             timeout=timeout,
@@ -1549,22 +1581,45 @@ def trace_movement_script(
             teardown_fn=_teardown_trace_session,
         )
 
+    if raise_on_error:
+        if not ok or errors:
+            if errors:
+                err = errors[0]
+                loc = f"line {err['line']}: " if err.get("line") else ""
+                raise ValueError(
+                    f"error in {os.path.basename(abs_script)}: {loc}{err.get('type', 'Error')}: {err.get('message', '')}"
+                )
+            raise ValueError(f"failed to trace {os.path.basename(abs_script)}")
+        if not captured_sessions:
+            raise ValueError(
+                f"{os.path.basename(abs_script)} has no run_track(...) block"
+            )
+
     if not captured_sessions:
         meter = TimelineMeterMap.default(fallback_duration)
-        return MovementTrace(
-            script_path=abs_script,
-            source_lines=source_lines,
-            statement_spans=stmt_spans,
-            const_names=const_names,
-            func_names=func_names,
-            timeline_seconds=fallback_duration,
-            meter_map=meter,
-            sections=(),
-            stems=(),
+        return (
+            MovementTrace(
+                script_path=abs_script,
+                source_lines=source_lines,
+                statement_spans=stmt_spans,
+                const_names=const_names,
+                func_names=func_names,
+                timeline_seconds=fallback_duration,
+                meter_map=meter,
+                sections=(),
+                stems=(),
+                duration_seconds=fallback_duration,
+            ),
+            None,
         )
 
     sess = captured_sessions[-1]
     tl_sec = float(sess.timeline_seconds or fallback_duration)
+    dur_sec = (
+        float(sess.backend.duration_seconds)
+        if hasattr(sess.backend, "duration_seconds") and sess.backend.duration_seconds > 0.0
+        else tl_sec
+    )
     auth_clock = sess.clock._authoritative_clock_unlocked()
     tempo_segs = auth_clock._active_conductor_segments_unlocked()
 
@@ -1668,6 +1723,33 @@ def trace_movement_script(
                     fn_start, fn_end = sp[0], max(sp[0], sp[1])
 
         stem_evs: List[StemEvent] = []
+        stem_sigs: List[Tuple[Any, ...]] = []
+        fx_nodes_map = getattr(sess.backend, "_fx_nodes", {}) or {}
+        bus_fx_map = getattr(sess.backend, "_bus_fx_nodes_map", {}) or {}
+        bus_gains = getattr(sess.backend, "_bus_gains", {}) or {}
+        bus_send_levels = getattr(sess.backend, "_bus_send_levels", {}) or {}
+        bus_amp_envs = getattr(sess.backend, "_bus_amp_envs", {}) or {}
+        bus_parents = getattr(sess.backend, "_bus_parents", {}) or {}
+        bus_parent_bus = getattr(sess.backend, "_bus_parent_bus", {}) or {}
+        bus_send_parent = getattr(sess.backend, "_bus_send_parent", {}) or {}
+
+        def _fx_chain_tuple(start_fid: Optional[str]) -> Tuple[Any, ...]:
+            chain: List[Any] = []
+            cur_fid = start_fid
+            seen: set = set()
+            while cur_fid and cur_fid in fx_nodes_map and cur_fid not in seen:
+                seen.add(cur_fid)
+                fnode = fx_nodes_map[cur_fid]
+                chain.append((fnode.name, _canonical_sig_val(fnode.params or {})))
+                cur_fid = fnode.parent_id
+            return tuple(chain)
+
+        global_fx_sig = tuple(
+            (fid, fx_nodes_map[fid].name, _canonical_sig_val(fx_nodes_map[fid].params or {}))
+            for fid in sorted(fx_nodes_map.keys())
+            if str(fid).startswith("global_")
+        )
+
         for ev in raw_evs:
             ln = (
                 getattr(ev, "_trace_inner_line", None)
@@ -1712,6 +1794,96 @@ def trace_movement_script(
                 )
             )
 
+            fx_chain_sig = _fx_chain_tuple(getattr(ev, "fx_id", None))
+
+            ev_bus = getattr(ev, "bus", None)
+            ev_ins = getattr(ev, "insert_bus", None)
+            ev_sbus = getattr(ev, "send_bus", None)
+            ev_send = _canonical_sig_val(getattr(ev, "send", None))
+            bus_sig_items: List[Any] = []
+            b_queue = [str(b) for b in (ev_bus, ev_ins, ev_sbus) if b]
+            b_visited: set = set()
+            while b_queue:
+                cur_b = b_queue.pop(0)
+                if cur_b in b_visited:
+                    continue
+                b_visited.add(cur_b)
+                b_fxs = tuple(
+                    (fx_nodes_map[fid].name, _canonical_sig_val(fx_nodes_map[fid].params or {}))
+                    for fid in bus_fx_map.get(cur_b, ())
+                    if fid in fx_nodes_map
+                )
+                bus_sig_items.append(
+                    (
+                        cur_b,
+                        _canonical_sig_val(bus_gains.get(cur_b, 1.0)),
+                        _canonical_sig_val(bus_send_levels.get(cur_b)),
+                        _canonical_sig_val(bus_amp_envs.get(cur_b)),
+                        b_fxs,
+                        _fx_chain_tuple(bus_parents.get(cur_b)),
+                    )
+                )
+                for nxt_b in (bus_parent_bus.get(cur_b), bus_send_parent.get(cur_b)):
+                    if nxt_b and str(nxt_b) not in b_visited:
+                        b_queue.append(str(nxt_b))
+
+            if hasattr(ev, "sample_path"):
+                source_specific_sig: Tuple[Any, ...] = (
+                    "sample",
+                    str(getattr(ev, "sample_path", "")),
+                    round(float(getattr(ev, "rate", 1.0) or 1.0), 5),
+                    round(float(getattr(ev, "start", 0.0) or 0.0), 5),
+                    round(float(getattr(ev, "finish", 1.0) or 1.0), 5),
+                    bool(getattr(ev, "loop", False)),
+                    _canonical_sig_val(getattr(ev, "loop_start", None)),
+                    _canonical_sig_val(getattr(ev, "loop_end", None)),
+                    _canonical_sig_val(getattr(ev, "loop_crossfade", None)),
+                    _canonical_sig_val(getattr(ev, "duration", None)),
+                    str(getattr(ev, "xfade_sample_path", None) or ""),
+                    round(float(getattr(ev, "xfade_gain_primary", 1.0) or 0.0), 4),
+                    round(float(getattr(ev, "xfade_gain_secondary", 0.0) or 0.0), 4),
+                    str(getattr(ev, "release_sample_path", None) or ""),
+                    round(float(getattr(ev, "release_sample_gain", 0.0) or 0.0), 4),
+                    _canonical_sig_val(getattr(ev, "rate_env", None)),
+                )
+            else:
+                source_specific_sig = (
+                    "synth",
+                    str(getattr(ev, "synth", "")),
+                    round(float(getattr(ev, "freq", 0.0) or 0.0), 4),
+                    _canonical_sig_val(getattr(ev, "target_freq", None)),
+                    round(float(getattr(ev, "slide_dur", 0.0) or 0.0), 5),
+                    _canonical_sig_val(getattr(ev, "seed", None)),
+                    round(float(getattr(ev, "res", 0.0) or 0.0), 4),
+                    _canonical_sig_val(getattr(ev, "cutoff_peak", None)),
+                    round(float(getattr(ev, "cutoff_decay", 0.5) or 0.0), 4),
+                    _canonical_sig_val(getattr(ev, "freq_env", None)),
+                )
+
+            stem_sigs.append(
+                (
+                    round(t_on, 5),
+                    round(float(getattr(ev, "end_time", t_on) or t_on), 5),
+                    round(float(getattr(ev, "amp", amp_val) or 0.0), 5),
+                    round(amp_val, 5),
+                    round(float(getattr(ev, "pan", 0.0) or 0.0), 4),
+                    round(att, 5),
+                    round(dec, 5),
+                    _canonical_sig_val(sus),
+                    _canonical_sig_val(getattr(ev, "release", None)),
+                    round(float(getattr(ev, "sustain_level", 1.0) or 0.0), 4),
+                    _canonical_sig_val(getattr(ev, "cutoff", None)),
+                    _canonical_sig_val(getattr(ev, "amp_env", None)),
+                    _canonical_sig_val(getattr(ev, "pan_env", None)),
+                    _canonical_sig_val(getattr(ev, "cutoff_env", None)),
+                    _canonical_sig_val(getattr(ev, "extra_params", None) or {}),
+                    source_specific_sig,
+                    fx_chain_sig,
+                    (ev_bus, ev_ins, ev_sbus, ev_send, tuple(bus_sig_items)),
+                    global_fx_sig,
+                )
+            )
+
         built_stems.append(
             StemTrace(
                 name=s_name,
@@ -1719,6 +1891,7 @@ def trace_movement_script(
                 fn_start=fn_start,
                 fn_end=fn_end,
                 events=stem_evs,
+                event_sigs=stem_sigs,
             )
         )
 
@@ -1734,17 +1907,37 @@ def trace_movement_script(
         stems=built_stems,
     )
 
-    return MovementTrace(
-        script_path=abs_script,
-        source_lines=source_lines,
-        statement_spans=stmt_spans,
-        const_names=const_names,
-        func_names=func_names,
-        timeline_seconds=tl_sec,
-        meter_map=meter_map,
-        sections=sections,
-        stems=tuple(built_stems),
+    return (
+        MovementTrace(
+            script_path=abs_script,
+            source_lines=source_lines,
+            statement_spans=stmt_spans,
+            const_names=const_names,
+            func_names=func_names,
+            timeline_seconds=tl_sec,
+            meter_map=meter_map,
+            sections=sections,
+            stems=tuple(built_stems),
+            duration_seconds=dur_sec,
+        ),
+        sess,
     )
+
+
+def trace_movement_script(
+    script_path: str,
+    fallback_duration: float = 0.0,
+    timeout: float = DEFAULT_TIMEOUT,
+    raise_on_error: bool = False,
+) -> MovementTrace:
+    """Executes `script_path` in real-engine dry-run mode and builds its `MovementTrace`."""
+    trace, _sess = _trace_movement_script_impl(
+        script_path=script_path,
+        fallback_duration=fallback_duration,
+        timeout=timeout,
+        raise_on_error=raise_on_error,
+    )
+    return trace
 
 
 # ---------------------------------------------------------------------------
