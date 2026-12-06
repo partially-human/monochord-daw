@@ -41,6 +41,14 @@ from monochord.player import (
     resolve_play_target,
     validate_nonneg_seconds,
 )
+from monochord.suggest import (
+    SuggestController,
+    SuggestSnapshot,
+    SuggestTarget,
+    SuggestionItem,
+    resolve_baseline_wav,
+    resolve_suggest_target,
+)
 
 # ---------------------------------------------------------------------------
 # 1. Ctypes Bindings: Cairo + Pango + PangoCairo + GObject + SDL2
@@ -51,7 +59,9 @@ CAIRO_OPERATOR_SOURCE = 1
 CAIRO_OPERATOR_OVER = 2
 CAIRO_FILTER_BILINEAR = 4
 PANGO_SCALE = 1024
+PANGO_ELLIPSIZE_NONE = 0
 PANGO_ELLIPSIZE_END = 3
+PANGO_WRAP_WORD_CHAR = 2
 
 SDL_INIT_AUDIO = 0x00000010
 SDL_INIT_VIDEO = 0x00000020
@@ -86,25 +96,37 @@ SDL_WINDOWEVENT_SIZE_CHANGED = 6
 SDLK_SPACE = 0x20
 SDLK_ESCAPE = 0x1B
 SDLK_TAB = 0x09
+SDLK_RETURN = 0x0D
 SDLK_0 = 0x30
 SDLK_1 = 0x31
 SDLK_2 = 0x32
 SDLK_9 = 0x39
+SDLK_LEFTBRACKET = 0x5B
+SDLK_RIGHTBRACKET = 0x5D
 SDLK_a = 0x61
+SDLK_b = 0x62
 SDLK_c = 0x63
 SDLK_d = 0x64
 SDLK_f = 0x66
+SDLK_j = 0x6A
+SDLK_k = 0x6B
 SDLK_q = 0x71
 SDLK_r = 0x72
 SDLK_s = 0x73
+SDLK_u = 0x75
 SDLK_w = 0x77
+SDLK_x = 0x78
+SDLK_y = 0x79
 SDLK_F11 = 0x40000044
 SDLK_HOME = 0x4000004A
+SDLK_PAGEUP = 0x4000004B
 SDLK_END = 0x4000004D
+SDLK_PAGEDOWN = 0x4000004E
 SDLK_RIGHT = 0x4000004F
 SDLK_LEFT = 0x40000050
 SDLK_DOWN = 0x40000051
 SDLK_UP = 0x40000052
+SDLK_KP_ENTER = 0x40000058
 SDLK_KP_1 = 0x40000059
 SDLK_KP_9 = 0x40000061
 SDLK_KP_0 = 0x40000062
@@ -276,12 +298,16 @@ class _CairoPangoLibs:
         p.pango_layout_set_font_description.restype = None
         p.pango_layout_set_text.argtypes = [c_p, ctypes.c_char_p, c_i]
         p.pango_layout_set_text.restype = None
+        p.pango_layout_set_attributes.argtypes = [c_p, c_p]
+        p.pango_layout_set_attributes.restype = None
         p.pango_layout_set_markup.argtypes = [c_p, ctypes.c_char_p, c_i]
         p.pango_layout_set_markup.restype = None
         p.pango_layout_set_width.argtypes = [c_p, c_i]
         p.pango_layout_set_width.restype = None
         p.pango_layout_set_ellipsize.argtypes = [c_p, c_i]
         p.pango_layout_set_ellipsize.restype = None
+        p.pango_layout_set_wrap.argtypes = [c_p, c_i]
+        p.pango_layout_set_wrap.restype = None
         p.pango_layout_get_pixel_size.argtypes = [c_p, ctypes.POINTER(c_i), ctypes.POINTER(c_i)]
         p.pango_layout_get_pixel_size.restype = None
 
@@ -412,8 +438,10 @@ C_IVORY = (0.918, 0.894, 0.843)      # #EAE4D7
 C_MUTED = (0.545, 0.533, 0.580)      # #8B8894
 C_DIM = (0.310, 0.320, 0.390)        # #4F5263
 C_GOLD = (0.910, 0.722, 0.353)       # #E8B85A
+C_AMBER = (0.941, 0.651, 0.251)      # #F0A640
 C_TEAL = (0.310, 0.820, 0.773)       # #4FD1C5
 C_GREEN = (0.451, 0.835, 0.565)      # #73D590
+C_CORAL = (0.910, 0.455, 0.490)      # #E8747D
 
 STEM_COLORS: Tuple[Tuple[float, float, float], ...] = (
     (0.910, 0.722, 0.353),  # Warm Gold   (#E8B85A)
@@ -525,12 +553,18 @@ class _PreRenderedStemSurface:
 
     @classmethod
     def page_bounds(
-        cls, stem: StemTrace, n_all: int, center_line: float
+        cls,
+        stem: StemTrace,
+        n_all: int,
+        center_line: float,
+        expand_full_file: bool = False,
     ) -> Tuple[int, int, int]:
         ctx_pad = 18
         n_eff = max(1, int(n_all))
-        full_start = max(1, stem.fn_start - ctx_pad)
-        full_end = min(n_eff, max(stem.fn_start, stem.fn_end) + ctx_pad)
+        if expand_full_file and n_eff <= cls.PAGE_SPAN:
+            return 0, 1, n_eff
+        full_start = 1 if expand_full_file else max(1, stem.fn_start - ctx_pad)
+        full_end = n_eff if expand_full_file else min(n_eff, max(stem.fn_start, stem.fn_end) + ctx_pad)
         if full_end - full_start + 1 <= cls.PAGE_SPAN:
             return 0, full_start, full_end
         clamped_c = max(float(full_start), min(float(full_end), float(center_line)))
@@ -551,11 +585,20 @@ class _PreRenderedStemSurface:
         tier_name: str,
         win_start: int,
         win_end: int,
+        line_status: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.cp = cp
         self.tier_name = tier_name
         self.surf_w = max(120, int(surf_w))
-        code_pt, lnum_pt, line_h, gutter_x, code_x = _CODE_TIERS[tier_name]
+        code_pt, lnum_pt, line_h, gutter_x, base_code_x = _CODE_TIERS[tier_name]
+        lines_map: Dict[str, str] = (
+            dict(line_status.get("lines") or {}) if isinstance(line_status, dict) else {}
+        )
+        deleted_after_map: Dict[str, Dict[str, Any]] = (
+            dict(line_status.get("deleted_after") or {}) if isinstance(line_status, dict) else {}
+        )
+        has_diff_markers = bool(lines_map or deleted_after_map)
+        code_x = base_code_x + (6 if has_diff_markers else 0)
         self.line_h = line_h
         self.code_x = code_x
 
@@ -603,6 +646,39 @@ class _PreRenderedStemSurface:
         funcs = set(trace.func_names) | _BUILTIN_DSL
         consts = set(trace.const_names)
 
+        def _draw_deletion_boundary(y_edge: float, del_count: int) -> None:
+            y_crisp = math.floor(y_edge) - 0.5
+            cp.cairo.cairo_set_source_rgba(ctx, C_CORAL[0], C_CORAL[1], C_CORAL[2], 0.24)
+            cp.cairo.cairo_rectangle(ctx, 0.0, y_edge - 1.5, float(self.surf_w), 3.0)
+            cp.cairo.cairo_fill(ctx)
+            cp.cairo.cairo_set_source_rgba(ctx, C_CORAL[0], C_CORAL[1], C_CORAL[2], 0.92)
+            cp.cairo.cairo_set_line_width(ctx, 1.4)
+            cp.cairo.cairo_move_to(ctx, 5.0, y_crisp)
+            cp.cairo.cairo_line_to(ctx, float(self.surf_w - 6), y_crisp)
+            cp.cairo.cairo_stroke(ctx)
+            # Left gutter deletion wedge
+            cp.cairo.cairo_move_to(ctx, 1.5, y_edge - 3.5)
+            cp.cairo.cairo_line_to(ctx, 7.5, y_edge)
+            cp.cairo.cairo_line_to(ctx, 1.5, y_edge + 3.5)
+            cp.cairo.cairo_close_path(ctx)
+            cp.cairo.cairo_fill(ctx)
+            if del_count > 0 and self.surf_w >= 180:
+                del_lbl = f"-{del_count}".encode("utf-8")
+                cp.pango.pango_layout_set_attributes(layout, None)
+                cp.pango.pango_layout_set_font_description(layout, font_lnum)
+                cp.pango.pango_layout_set_width(layout, -1)
+                cp.pango.pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE)
+                cp.pango.pango_layout_set_text(layout, del_lbl, -1)
+                cp.pango.pango_layout_get_pixel_size(layout, ctypes.byref(w_i), ctypes.byref(h_i))
+                bx_d = float(self.surf_w - w_i.value - 8)
+                by_d = max(1.0, y_edge - h_i.value * 0.5)
+                cp.cairo.cairo_set_source_rgba(ctx, C_PANEL[0], C_PANEL[1], C_PANEL[2], 0.92)
+                cp.cairo.cairo_rectangle(ctx, bx_d - 3.0, by_d - 1.0, float(w_i.value + 6), float(h_i.value + 2))
+                cp.cairo.cairo_fill(ctx)
+                cp.cairo.cairo_set_source_rgba(ctx, C_CORAL[0], C_CORAL[1], C_CORAL[2], 0.96)
+                cp.cairo.cairo_move_to(ctx, bx_d, by_d)
+                cp.pangocairo.pango_cairo_show_layout(ctx, layout)
+
         try:
             cp.cairo.cairo_set_operator(ctx, CAIRO_OPERATOR_SOURCE)
             cp.cairo.cairo_set_source_rgba(ctx, 0.0, 0.0, 0.0, 0.0)
@@ -614,8 +690,35 @@ class _PreRenderedStemSurface:
             for idx, raw_line in enumerate(slice_lines):
                 lineno = self.start_line + idx
                 y = float(self.TOP_PAD + idx * line_h)
+                diff_kind = lines_map.get(str(lineno))
                 in_fn = stem.fn_start <= lineno <= stem.fn_end
-                alpha = 1.0 if in_fn else 0.30
+                alpha = 1.0 if (in_fn or diff_kind in ("added", "modified")) else 0.30
+
+                if idx == 0 and lineno == 1 and "0" in deleted_after_map:
+                    d0 = deleted_after_map["0"]
+                    _draw_deletion_boundary(y, int(d0.get("count", 1)) if isinstance(d0, dict) else 1)
+
+                # Optional suggestion diff tint + gutter marker
+                lnum_rgba = (C_DIM[0], C_DIM[1], C_DIM[2], 0.88 * alpha)
+                gutter_mark: Optional[Tuple[bytes, Tuple[float, float, float]]] = None
+                if diff_kind == "added":
+                    cp.cairo.cairo_set_source_rgba(ctx, 0.16, 0.72, 0.38, 0.22)
+                    cp.cairo.cairo_rectangle(ctx, 0.0, y, float(self.surf_w), float(line_h))
+                    cp.cairo.cairo_fill(ctx)
+                    cp.cairo.cairo_set_source_rgba(ctx, C_GREEN[0], C_GREEN[1], C_GREEN[2], 0.95)
+                    cp.cairo.cairo_rectangle(ctx, 1.0, y + 0.5, 3.2, float(line_h) - 1.0)
+                    cp.cairo.cairo_fill(ctx)
+                    lnum_rgba = (C_GREEN[0], C_GREEN[1], C_GREEN[2], 0.96)
+                    gutter_mark = (b"+", C_GREEN)
+                elif diff_kind == "modified":
+                    cp.cairo.cairo_set_source_rgba(ctx, 0.94, 0.64, 0.20, 0.22)
+                    cp.cairo.cairo_rectangle(ctx, 0.0, y, float(self.surf_w), float(line_h))
+                    cp.cairo.cairo_fill(ctx)
+                    cp.cairo.cairo_set_source_rgba(ctx, C_AMBER[0], C_AMBER[1], C_AMBER[2], 0.95)
+                    cp.cairo.cairo_rectangle(ctx, 1.0, y + 0.5, 3.2, float(line_h) - 1.0)
+                    cp.cairo.cairo_fill(ctx)
+                    lnum_rgba = (C_AMBER[0], C_AMBER[1], C_AMBER[2], 0.96)
+                    gutter_mark = (b"~", C_AMBER)
 
                 if raw_line.startswith(" " * dedent):
                     disp = raw_line[dedent:]
@@ -624,13 +727,23 @@ class _PreRenderedStemSurface:
 
                 # Line number
                 lnum_txt = f"{lineno:4d}".encode("utf-8")
+                cp.pango.pango_layout_set_attributes(layout, None)
                 cp.pango.pango_layout_set_font_description(layout, font_lnum)
                 cp.pango.pango_layout_set_width(layout, -1)
+                cp.pango.pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE)
                 cp.pango.pango_layout_set_text(layout, lnum_txt, -1)
                 cp.pango.pango_layout_get_pixel_size(layout, ctypes.byref(w_i), ctypes.byref(h_i))
-                cp.cairo.cairo_set_source_rgba(ctx, C_DIM[0], C_DIM[1], C_DIM[2], 0.88 * alpha)
+                cp.cairo.cairo_set_source_rgba(ctx, *lnum_rgba)
                 cp.cairo.cairo_move_to(ctx, float(gutter_x - w_i.value), y + 1.0)
                 cp.pangocairo.pango_cairo_show_layout(ctx, layout)
+
+                if gutter_mark is not None:
+                    gm_bytes, gm_col = gutter_mark
+                    cp.pango.pango_layout_set_attributes(layout, None)
+                    cp.pango.pango_layout_set_text(layout, gm_bytes, -1)
+                    cp.cairo.cairo_set_source_rgba(ctx, gm_col[0], gm_col[1], gm_col[2], 0.98)
+                    cp.cairo.cairo_move_to(ctx, float(gutter_x + 3), y + 1.0)
+                    cp.pangocairo.pango_cairo_show_layout(ctx, layout)
 
                 # Syntax-highlighted code
                 markup, in_doc = _syntax_pango_markup(disp, funcs, consts, in_doc)
@@ -650,6 +763,13 @@ class _PreRenderedStemSurface:
                     cp.cairo.cairo_move_to(ctx, float(code_x), y)
                     cp.pangocairo.pango_cairo_show_layout(ctx, layout)
 
+                if str(lineno) in deleted_after_map:
+                    dn = deleted_after_map[str(lineno)]
+                    _draw_deletion_boundary(
+                        y + float(line_h),
+                        int(dn.get("count", 1)) if isinstance(dn, dict) else 1,
+                    )
+
             cp.cairo.cairo_surface_flush(self.surf)
         finally:
             cp.gobject.g_object_unref(layout)
@@ -663,25 +783,17 @@ class _PreRenderedStemSurface:
             self.surf = None
 
 
-class CairoFrameRenderer:
-    """Renders full-screen player frames onto an ARGB32 numpy buffer and tracks mouse hit zones."""
-
-    PLAYHEAD_FRAC = 0.50
-    SPEC_WINDOW_SEC = 12.0
-    MAX_VISIBLE_STEMS = 6
-    MAX_CACHED_STEM_SURFACES = 24
+class _CairoCanvasBase:
+    """Shared ARGB32 offscreen Cairo surface, HiDPI scaling, Pango typography, and drawing primitives."""
 
     def __init__(
         self,
-        controller: PlayerController,
         logical_w: int = 1920,
         logical_h: int = 1080,
         phys_w: Optional[int] = None,
         phys_h: Optional[int] = None,
     ) -> None:
         self.cp = _get_cp()
-        self.controller = controller
-
         self.logical_w = max(640, int(logical_w))
         self.logical_h = max(420, int(logical_h))
         self.phys_w = max(1, int(phys_w if phys_w is not None else self.logical_w))
@@ -693,7 +805,6 @@ class CairoFrameRenderer:
         self._layout: Optional[int] = None
         self._create_frame_surface()
 
-        # Reusable Pango font descriptions
         p = self.cp.pango
         self._f_title = p.pango_font_description_from_string(
             b"Liberation Serif, DejaVu Serif, Serif Bold 16"
@@ -711,29 +822,9 @@ class CairoFrameRenderer:
             b"JetBrainsMono Nerd Font, JetBrains Mono, Liberation Mono, Monospace 8.2"
         )
 
-        # Cached stem code surfaces keyed by (mvt_index, stem_name, surf_w, tier, page_idx)
-        self._stem_surfaces: OrderedDict[
-            Tuple[int, str, int, str, int], _PreRenderedStemSurface
-        ] = OrderedDict()
-        self._stem_scroll: Dict[Tuple[int, str], float] = {}
-        self._stem_wheel_offset: Dict[Tuple[int, str], float] = {}
-        self._stem_energy_smooth: Dict[Tuple[int, str], float] = {}
-        self.stem_page_offset: int = 0
-        self._selected_stems: Dict[int, List[str]] = {}
-
-        # UI hit-test rectangles in logical coordinates: (x, y, w, h)
-        self.scrubber_rect: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
-        self.spec_plot_rect: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
-        self.copy_btn_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
-        self.span_pill_rects: List[Tuple[float, float, float, float, float]] = []  # (x, y, w, h, start_sec)
-        self.audio_pill_rects: List[Dict[str, Any]] = []
-        self.stem_pill_rects: List[Dict[str, Any]] = []
-        self.stem_panel_hit: List[Dict[str, Any]] = []
-
         self.hover_xy: Optional[Tuple[float, float]] = None
         self.toast_text: str = ""
         self.toast_until: float = 0.0
-        self._last_spec_t_left: float = 0.0
 
     def _create_frame_surface(self) -> None:
         c = self.cp.cairo
@@ -769,10 +860,7 @@ class CairoFrameRenderer:
         self.logical_w, self.logical_h, self.phys_w, self.phys_h = lw, lh, pw, ph
         self._create_frame_surface()
 
-    def close(self) -> None:
-        for surf_obj in self._stem_surfaces.values():
-            surf_obj.destroy()
-        self._stem_surfaces.clear()
+    def _close_canvas(self) -> None:
         if self._layout:
             self.cp.gobject.g_object_unref(self._layout)
             self._layout = None
@@ -792,28 +880,16 @@ class CairoFrameRenderer:
         self.toast_text = message
         self.toast_until = time.monotonic() + duration
 
-    def reset_wheel_offsets(self) -> None:
-        self._stem_wheel_offset.clear()
-
-    def scroll_stem_at(self, mx: float, my: float, wheel_y: float) -> bool:
-        for ph in self.stem_panel_hit:
-            rx, ry, rw, rh = ph["rect"]
-            if rx <= mx <= rx + rw and ry <= my <= ry + rh:
-                key = (ph["mvt_index"], ph["stem_name"])
-                cur = self._stem_wheel_offset.get(key, 0.0)
-                self._stem_wheel_offset[key] = max(-200.0, min(200.0, cur - wheel_y * 3.0))
-                return True
-        return False
-
-    # -- Cairo / Pango primitives ----------------------------------------------
     def _rounded_rect(self, x: float, y: float, w: float, h: float, r: float) -> None:
         c = self.cp.cairo
         ctx = self._ctx
-        r = max(0.0, min(r, w * 0.5, h * 0.5))
+        w_eff = max(0.0, float(w))
+        h_eff = max(0.0, float(h))
+        r = max(0.0, min(r, w_eff * 0.5, h_eff * 0.5))
         c.cairo_new_sub_path(ctx)
-        c.cairo_arc(ctx, x + w - r, y + r, r, -math.pi * 0.5, 0.0)
-        c.cairo_arc(ctx, x + w - r, y + h - r, r, 0.0, math.pi * 0.5)
-        c.cairo_arc(ctx, x + r, y + h - r, r, math.pi * 0.5, math.pi)
+        c.cairo_arc(ctx, x + w_eff - r, y + r, r, -math.pi * 0.5, 0.0)
+        c.cairo_arc(ctx, x + w_eff - r, y + h_eff - r, r, 0.0, math.pi * 0.5)
+        c.cairo_arc(ctx, x + r, y + h_eff - r, r, math.pi * 0.5, math.pi)
         c.cairo_arc(ctx, x + r, y + r, r, math.pi, 1.5 * math.pi)
         c.cairo_close_path(ctx)
 
@@ -849,6 +925,7 @@ class CairoFrameRenderer:
             cp.pango.pango_layout_set_ellipsize(lay, PANGO_ELLIPSIZE_END)
         else:
             cp.pango.pango_layout_set_width(lay, -1)
+            cp.pango.pango_layout_set_ellipsize(lay, PANGO_ELLIPSIZE_NONE)
         cp.pango.pango_layout_set_text(lay, text.encode("utf-8"), -1)
         wi = ctypes.c_int(0)
         hi = ctypes.c_int(0)
@@ -860,16 +937,114 @@ class CairoFrameRenderer:
         cp.pangocairo.pango_cairo_show_layout(self._ctx, lay)
         return tw, th
 
+    def _wrapped_text(
+        self,
+        x: float,
+        y: float,
+        text: str,
+        font_desc: int,
+        rgba: Tuple[float, float, float, float],
+        max_w: float,
+        draw: bool = True,
+    ) -> Tuple[int, int]:
+        cp = self.cp
+        lay = self._layout
+        cp.pango.pango_layout_set_font_description(lay, font_desc)
+        cp.pango.pango_layout_set_ellipsize(lay, PANGO_ELLIPSIZE_NONE)
+        cp.pango.pango_layout_set_wrap(lay, PANGO_WRAP_WORD_CHAR)
+        cp.pango.pango_layout_set_width(lay, max(16, int(max_w)) * PANGO_SCALE)
+        cp.pango.pango_layout_set_text(lay, text.encode("utf-8"), -1)
+        wi = ctypes.c_int(0)
+        hi = ctypes.c_int(0)
+        cp.pango.pango_layout_get_pixel_size(lay, ctypes.byref(wi), ctypes.byref(hi))
+        if draw:
+            cp.cairo.cairo_set_source_rgba(self._ctx, rgba[0], rgba[1], rgba[2], rgba[3])
+            cp.cairo.cairo_move_to(self._ctx, float(x), float(y))
+            cp.pangocairo.pango_cairo_show_layout(self._ctx, lay)
+        return wi.value, hi.value
+
     def _text_size(self, text: str, font_desc: int) -> Tuple[int, int]:
         cp = self.cp
         lay = self._layout
         cp.pango.pango_layout_set_font_description(lay, font_desc)
         cp.pango.pango_layout_set_width(lay, -1)
+        cp.pango.pango_layout_set_ellipsize(lay, PANGO_ELLIPSIZE_NONE)
         cp.pango.pango_layout_set_text(lay, text.encode("utf-8"), -1)
         wi = ctypes.c_int(0)
         hi = ctypes.c_int(0)
         cp.pango.pango_layout_get_pixel_size(lay, ctypes.byref(wi), ctypes.byref(hi))
         return wi.value, hi.value
+
+    def write_png(self, out_path: str) -> None:
+        """Writes the most recently rendered frame surface to a PNG file (for diagnostics/tests)."""
+        if self._surf:
+            rc = self.cp.cairo.cairo_surface_write_to_png(self._surf, out_path.encode("utf-8"))
+            if rc != 0:
+                raise RuntimeError(f"cairo_surface_write_to_png failed with status {rc}")
+
+
+class CairoFrameRenderer(_CairoCanvasBase):
+    """Renders full-screen player frames onto an ARGB32 numpy buffer and tracks mouse hit zones."""
+
+    PLAYHEAD_FRAC = 0.50
+    SPEC_WINDOW_SEC = 12.0
+    MAX_VISIBLE_STEMS = 6
+    MAX_CACHED_STEM_SURFACES = 24
+
+    def __init__(
+        self,
+        controller: PlayerController,
+        logical_w: int = 1920,
+        logical_h: int = 1080,
+        phys_w: Optional[int] = None,
+        phys_h: Optional[int] = None,
+    ) -> None:
+        super().__init__(
+            logical_w=logical_w,
+            logical_h=logical_h,
+            phys_w=phys_w,
+            phys_h=phys_h,
+        )
+        self.controller = controller
+
+        # Cached stem code surfaces keyed by (mvt_index, stem_name, surf_w, tier, page_idx)
+        self._stem_surfaces: OrderedDict[
+            Tuple[int, str, int, str, int], _PreRenderedStemSurface
+        ] = OrderedDict()
+        self._stem_scroll: Dict[Tuple[int, str], float] = {}
+        self._stem_wheel_offset: Dict[Tuple[int, str], float] = {}
+        self._stem_energy_smooth: Dict[Tuple[int, str], float] = {}
+        self.stem_page_offset: int = 0
+        self._selected_stems: Dict[int, List[str]] = {}
+
+        # UI hit-test rectangles in logical coordinates: (x, y, w, h)
+        self.scrubber_rect: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+        self.spec_plot_rect: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+        self.copy_btn_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.span_pill_rects: List[Tuple[float, float, float, float, float]] = []  # (x, y, w, h, start_sec)
+        self.audio_pill_rects: List[Dict[str, Any]] = []
+        self.stem_pill_rects: List[Dict[str, Any]] = []
+        self.stem_panel_hit: List[Dict[str, Any]] = []
+        self._last_spec_t_left: float = 0.0
+
+    def close(self) -> None:
+        for surf_obj in self._stem_surfaces.values():
+            surf_obj.destroy()
+        self._stem_surfaces.clear()
+        self._close_canvas()
+
+    def reset_wheel_offsets(self) -> None:
+        self._stem_wheel_offset.clear()
+
+    def scroll_stem_at(self, mx: float, my: float, wheel_y: float) -> bool:
+        for ph in self.stem_panel_hit:
+            rx, ry, rw, rh = ph["rect"]
+            if rx <= mx <= rx + rw and ry <= my <= ry + rh:
+                key = (ph["mvt_index"], ph["stem_name"])
+                cur = self._stem_wheel_offset.get(key, 0.0)
+                self._stem_wheel_offset[key] = max(-200.0, min(200.0, cur - wheel_y * 3.0))
+                return True
+        return False
 
     def _get_stem_surface(
         self,
@@ -2087,13 +2262,6 @@ class CairoFrameRenderer:
         )
         self._text(fx + fw * 0.5, hk_y, hotkeys, self._f_xs, (*C_MUTED, 0.88), align="center", max_w=fw - 24.0)
 
-    def write_png(self, out_path: str) -> None:
-        """Writes the most recently rendered frame surface to a PNG file (for diagnostics/tests)."""
-        if self._surf:
-            rc = self.cp.cairo.cairo_surface_write_to_png(self._surf, out_path.encode("utf-8"))
-            if rc != 0:
-                raise RuntimeError(f"cairo_surface_write_to_png failed with status {rc}")
-
 
 # ---------------------------------------------------------------------------
 # 4. Sample-Accurate SDL2 Seekable Audio Transport
@@ -2820,3 +2988,2127 @@ def run_player_app(
         sdl.SDL_Quit()
 
     return 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Decluttered Suggestion Review UI (`monochord suggest` — Priority 1.3)
+# ---------------------------------------------------------------------------
+
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@")
+
+
+def _decision_palette(status: str) -> Tuple[Tuple[float, float, float], str]:
+    st = (status or "pending").strip().lower()
+    if st == "accepted":
+        return C_GREEN, "✔"
+    if st == "rejected":
+        return C_CORAL, "✘"
+    return C_GOLD, "·"
+
+
+class SDLSuggestAudio:
+    """Streams `SuggestController.read_audio_frames` via `SDL_QueueAudio` with instant `flush_epoch` clearing."""
+
+    CHUNK_FRAMES = 1024
+    TARGET_QUEUE_SEC = 0.095
+    FADE_MS = 3.0
+
+    def __init__(self, sdl_lib: _SDLLib, controller: SuggestController) -> None:
+        self._sdl = sdl_lib.sdl
+        self.controller = controller
+        self.sr = int(controller.sample_rate)
+        self._frame_bytes = 8  # stereo float32 = 2 * 4 bytes
+
+        self._dev_id: int = 0
+        self._open_sdl_device(self.sr)
+
+        self._cli_cmd: Optional[List[str]] = (
+            _build_cli_pcm_command(self.sr) if self._dev_id == 0 else None
+        )
+        self._cli_proc: Optional[subprocess.Popen] = None
+        self._cli_thread: Optional[threading.Thread] = None
+        self._cli_stop: Optional[threading.Event] = None
+
+        self._last_flush_epoch: int = controller.flush_epoch
+        self._device_unpaused: bool = False
+        self._needs_fade_in: bool = True
+        self._wall_last_time: float = time.monotonic()
+        self.flush_count: int = 0
+
+        fade_len = max(8, int(round(self.sr * (self.FADE_MS / 1000.0))))
+        self._fade_ramp = (
+            0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, fade_len, dtype=np.float32))
+        )[:, None]
+
+    def _open_sdl_device(self, sr: int) -> None:
+        desired = _SDLAudioSpec(
+            freq=int(sr),
+            format=AUDIO_F32LSB,
+            channels=2,
+            silence=0,
+            samples=1024,
+            padding=0,
+            size=0,
+            callback=None,
+            userdata=None,
+        )
+        obtained = _SDLAudioSpec()
+        if self._sdl.SDL_InitSubSystem(SDL_INIT_AUDIO) == 0:
+            dev = self._sdl.SDL_OpenAudioDevice(
+                None, 0, ctypes.byref(desired), ctypes.byref(obtained), 0
+            )
+            if dev != 0:
+                self._dev_id = int(dev)
+
+    def queued_seconds(self) -> float:
+        """Returns exact buffered seconds currently sitting in SDL's hardware queue."""
+        if self._dev_id == 0:
+            return 0.0
+        q_bytes = int(self._sdl.SDL_GetQueuedAudioSize(self._dev_id))
+        return (q_bytes // self._frame_bytes) / float(max(1, self.sr))
+
+    def arm_fade_in(self) -> None:
+        """Arms a short click-free ramp after a hard seek/audition jump (not used on A/B crossfades)."""
+        self._needs_fade_in = True
+
+    def _stop_cli_pipe(self) -> None:
+        ev = self._cli_stop
+        if ev is not None:
+            ev.set()
+        proc = self._cli_proc
+        self._cli_proc = None
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.2)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+        thr = self._cli_thread
+        self._cli_thread = None
+        if thr is not None and thr.is_alive():
+            thr.join(timeout=0.3)
+        self._cli_stop = None
+
+    def _start_cli_pipe(self) -> None:
+        self._stop_cli_pipe()
+        if not self._cli_cmd:
+            return
+        try:
+            proc = subprocess.Popen(
+                self._cli_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            self._cli_cmd = None
+            return
+
+        stop_ev = threading.Event()
+        self._cli_proc = proc
+        self._cli_stop = stop_ev
+        ctrl = self.controller
+        fade_ramp = self._fade_ramp
+        apply_fade = self._needs_fade_in
+        self._needs_fade_in = False
+
+        def _feed() -> None:
+            first = apply_fade
+            stdin = proc.stdin
+            if stdin is None:
+                return
+            try:
+                while not stop_ev.is_set() and ctrl.playing:
+                    chunk = ctrl.read_audio_frames(512)
+                    if len(chunk) <= 0:
+                        break
+                    if first:
+                        m = min(len(chunk), len(fade_ramp))
+                        chunk = chunk.copy()
+                        chunk[:m] *= fade_ramp[:m]
+                        first = False
+                    pcm16 = (np.clip(chunk, -1.0, 1.0) * 32767.0).astype("<i2")
+                    stdin.write(pcm16.tobytes())
+                stdin.flush()
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    stdin.close()
+                except OSError:
+                    pass
+
+        thr = threading.Thread(target=_feed, name="monochord-suggest-cli-audio", daemon=True)
+        self._cli_thread = thr
+        thr.start()
+
+    def sync(self) -> None:
+        """Flushes stale queued audio when `controller.flush_epoch` increments and tops up the queue."""
+        cur_epoch = self.controller.flush_epoch
+        flushed = cur_epoch != self._last_flush_epoch
+        if flushed:
+            self._last_flush_epoch = cur_epoch
+            self.flush_count += 1
+            if self._dev_id != 0:
+                self._sdl.SDL_ClearQueuedAudio(self._dev_id)
+            else:
+                self._stop_cli_pipe()
+            self._wall_last_time = time.monotonic()
+
+        if self._dev_id != 0:
+            if self.controller.playing and not self.controller.scrubbing:
+                q_bytes = int(self._sdl.SDL_GetQueuedAudioSize(self._dev_id))
+                queued_f = q_bytes // self._frame_bytes
+                target_f = max(self.CHUNK_FRAMES, int(round(self.TARGET_QUEUE_SEC * self.sr)))
+                while queued_f < target_f and self.controller.playing:
+                    chunk = self.controller.read_audio_frames(self.CHUNK_FRAMES)
+                    got = len(chunk)
+                    if got <= 0:
+                        break
+                    chunk = np.clip(chunk, -1.0, 1.0)
+                    if self._needs_fade_in:
+                        m = min(got, len(self._fade_ramp))
+                        chunk = chunk.copy()
+                        chunk[:m] *= self._fade_ramp[:m]
+                        self._needs_fade_in = False
+                    self._sdl.SDL_QueueAudio(
+                        self._dev_id,
+                        chunk.ctypes.data_as(ctypes.c_void_p),
+                        got * self._frame_bytes,
+                    )
+                    queued_f += got
+                if queued_f > 0 and not self._device_unpaused:
+                    self._sdl.SDL_PauseAudioDevice(self._dev_id, 0)
+                    self._device_unpaused = True
+            else:
+                rem_bytes = int(self._sdl.SDL_GetQueuedAudioSize(self._dev_id))
+                if flushed or self.controller.scrubbing or rem_bytes == 0:
+                    if self._device_unpaused:
+                        self._sdl.SDL_PauseAudioDevice(self._dev_id, 1)
+                        self._device_unpaused = False
+        else:
+            if self.controller.playing and not self.controller.scrubbing:
+                if self._cli_cmd is not None:
+                    if self._cli_proc is None or self._cli_proc.poll() is not None:
+                        self._start_cli_pipe()
+                else:
+                    now = time.monotonic()
+                    dt = max(0.0, min(0.25, now - self._wall_last_time))
+                    self._wall_last_time = now
+                    n_adv = int(round(dt * self.sr))
+                    if n_adv > 0:
+                        self.controller.read_audio_frames(n_adv)
+                        self._needs_fade_in = False
+            else:
+                self._stop_cli_pipe()
+                self._wall_last_time = time.monotonic()
+
+    def close(self) -> None:
+        self._stop_cli_pipe()
+        if self._dev_id != 0:
+            self._sdl.SDL_PauseAudioDevice(self._dev_id, 1)
+            self._sdl.SDL_ClearQueuedAudio(self._dev_id)
+            self._sdl.SDL_CloseAudioDevice(self._dev_id)
+            self._dev_id = 0
+            self._device_unpaused = False
+        self._sdl.SDL_QuitSubSystem(SDL_INIT_AUDIO)
+
+
+class SuggestCairoRenderer(_CairoCanvasBase):
+    """Decluttered three-zone `Cairo` + `Pango` renderer for `monochord suggest` (no spectrogram)."""
+
+    MAX_VISIBLE_DIFF_STEMS = 4
+    MAX_CACHED_STEM_SURFACES = 24
+
+    def __init__(
+        self,
+        controller: SuggestController,
+        logical_w: int = 1920,
+        logical_h: int = 1080,
+        phys_w: Optional[int] = None,
+        phys_h: Optional[int] = None,
+    ) -> None:
+        super().__init__(
+            logical_w=logical_w,
+            logical_h=logical_h,
+            phys_w=phys_w,
+            phys_h=phys_h,
+        )
+        self.controller = controller
+        self.diff_mode: bool = False
+        self.diff_stem_page_offset: int = 0
+
+        # Surface cache keyed by (source_tag, trace_key, stem_name, surf_w, tier, page_idx)
+        self._stem_surfaces: OrderedDict[
+            Tuple[str, str, str, int, str, int], _PreRenderedStemSurface
+        ] = OrderedDict()
+        self._stem_scroll: Dict[Tuple[str, str, str], float] = {}
+        self._stem_wheel_offset: Dict[str, float] = {}
+        self._stem_energy_smooth: Dict[str, float] = {}
+
+        self._list_scroll_px: float = 0.0
+        self._list_max_scroll_px: float = 0.0
+        self._last_auto_sel_idx: int = -2
+        self._rationale_scroll_px: float = 0.0
+        self._rationale_max_scroll_px: float = 0.0
+        self._diff_scroll_px: float = 0.0
+        self._diff_max_scroll_px: float = 0.0
+        self._last_selected_id: Optional[str] = None
+
+        # Hit-test rectangles in logical coordinates
+        self.play_btn_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.mode_pill_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.copy_btn_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.scrubber_rect: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+        self.region_pill_rects: List[Dict[str, Any]] = []
+
+        self.sidebar_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.suggestion_list_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.suggestion_row_rects: List[Dict[str, Any]] = []
+        self.rationale_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.decision_btn_rects: List[Dict[str, Any]] = []
+
+        self.code_area_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.diff_toggle_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self.diff_stem_pill_rects: List[Dict[str, Any]] = []
+        self.stem_panel_hit: List[Dict[str, Any]] = []
+        self.diff_view_rect: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._last_snap: Optional[SuggestSnapshot] = None
+
+    def close(self) -> None:
+        self.clear_surface_cache()
+        self._close_canvas()
+
+    def clear_surface_cache(self) -> None:
+        for surf_obj in self._stem_surfaces.values():
+            surf_obj.destroy()
+        self._stem_surfaces.clear()
+        self._stem_scroll.clear()
+
+    def reset_scroll_offsets(self) -> None:
+        self._stem_wheel_offset.clear()
+        self._rationale_scroll_px = 0.0
+        self._diff_scroll_px = 0.0
+
+    def reset_wheel_offsets(self) -> None:
+        self._stem_wheel_offset.clear()
+
+    @staticmethod
+    def has_audible_diff_stems(snap: SuggestSnapshot) -> bool:
+        return bool(snap.diff_stems) and any(len(st.events) > 0 for st in snap.diff_stems)
+
+    def is_effective_diff_mode(self, snap: SuggestSnapshot) -> bool:
+        if snap.selected is None:
+            return False
+        return self.diff_mode or not self.has_audible_diff_stems(snap)
+
+    def toggle_diff_mode(self) -> bool:
+        self.diff_mode = not self.diff_mode
+        self._diff_scroll_px = 0.0
+        return self.diff_mode
+
+    def cycle_diff_stem_page(self, delta: int) -> None:
+        self.diff_stem_page_offset += int(delta)
+
+    def scroll_diff(self, delta_px: float) -> None:
+        self._diff_scroll_px = max(
+            0.0, min(self._diff_max_scroll_px, self._diff_scroll_px + float(delta_px))
+        )
+
+    def scroll_rationale(self, delta_px: float) -> None:
+        self._rationale_scroll_px = max(
+            0.0, min(self._rationale_max_scroll_px, self._rationale_scroll_px + float(delta_px))
+        )
+
+    def scroll_list(self, delta_px: float) -> None:
+        self._list_scroll_px = max(
+            0.0, min(self._list_max_scroll_px, self._list_scroll_px + float(delta_px))
+        )
+
+    def handle_mouse_wheel(
+        self,
+        mx: float,
+        my: float,
+        wheel_y: float,
+        snap: Optional[SuggestSnapshot] = None,
+    ) -> bool:
+        eff_snap = snap if snap is not None else self._last_snap
+        step = -float(wheel_y) * 34.0
+
+        lx, ly, lw, lh = self.suggestion_list_rect
+        if lw > 0 and lx <= mx <= lx + lw and ly <= my <= ly + lh:
+            self.scroll_list(step)
+            return True
+
+        rx, ry, rw, rh = self.rationale_rect
+        if rw > 0 and rx <= mx <= rx + rw and ry <= my <= ry + rh:
+            self.scroll_rationale(step)
+            return True
+
+        if eff_snap is not None and self.is_effective_diff_mode(eff_snap):
+            dx, dy, dw, dh = self.diff_view_rect
+            if dw > 0 and dx <= mx <= dx + dw and dy <= my <= dy + dh:
+                self.scroll_diff(step)
+                return True
+
+        for ph in self.stem_panel_hit:
+            px, py, pw, ph_h = ph["rect"]
+            if px <= mx <= px + pw and py <= my <= py + ph_h:
+                st_name = ph["stem_name"]
+                cur = self._stem_wheel_offset.get(st_name, 0.0)
+                self._stem_wheel_offset[st_name] = max(-250.0, min(250.0, cur - float(wheel_y) * 3.0))
+                return True
+        return False
+
+    # -- Hit-testing -----------------------------------------------------------
+
+    @staticmethod
+    def _pt_in_rect(mx: float, my: float, rect: Tuple[float, float, float, float]) -> bool:
+        rx, ry, rw, rh = rect
+        return rw > 0.0 and rh > 0.0 and rx <= mx <= rx + rw and ry <= my <= ry + rh
+
+    def hit_test_play_btn(self, mx: float, my: float) -> bool:
+        return self._pt_in_rect(mx, my, self.play_btn_rect)
+
+    def hit_test_mode_pill(self, mx: float, my: float) -> bool:
+        return self._pt_in_rect(mx, my, self.mode_pill_rect)
+
+    def hit_test_copy_btn(self, mx: float, my: float) -> bool:
+        return self._pt_in_rect(mx, my, self.copy_btn_rect)
+
+    def hit_test_region_pill(self, mx: float, my: float) -> Optional[Dict[str, Any]]:
+        for pill in reversed(self.region_pill_rects):
+            if self._pt_in_rect(mx, my, pill["rect"]):
+                return pill
+        return None
+
+    def hit_test_scrubber(self, mx: float, my: float) -> Optional[float]:
+        sx, sy, sw, sh = self.scrubber_rect
+        if sw > 0.0 and sx - 10.0 <= mx <= sx + sw + 10.0 and sy - 2.0 <= my <= sy + sh + 6.0:
+            frac = max(0.0, min(1.0, (mx - sx) / max(1.0, sw)))
+            total_s = self._last_snap.total_seconds if self._last_snap is not None else self.controller.total_seconds
+            return frac * total_s
+        return None
+
+    def hit_test_suggestion_row(self, mx: float, my: float) -> Optional[Dict[str, Any]]:
+        for row in self.suggestion_row_rects:
+            if self._pt_in_rect(mx, my, row["rect"]):
+                play_hit = self._pt_in_rect(mx, my, row["play_rect"])
+                return {**row, "play_hit": play_hit}
+        return None
+
+    def hit_test_decision_btn(self, mx: float, my: float) -> Optional[str]:
+        for btn in self.decision_btn_rects:
+            if self._pt_in_rect(mx, my, btn["rect"]):
+                return str(btn["status"])
+        return None
+
+    def hit_test_diff_toggle(self, mx: float, my: float) -> bool:
+        return self._pt_in_rect(mx, my, self.diff_toggle_rect)
+
+    def hit_test_diff_stem_pill(self, mx: float, my: float) -> Optional[Dict[str, Any]]:
+        for pill in self.diff_stem_pill_rects:
+            if self._pt_in_rect(mx, my, pill["rect"]):
+                return pill
+        return None
+
+    def hit_test_stem_line(self, mx: float, my: float) -> Optional[Tuple[str, int]]:
+        for ph in self.stem_panel_hit:
+            if self._pt_in_rect(mx, my, ph["vp_rect"]):
+                ln = int(math.floor((my - ph["offset_y"] - _PreRenderedStemSurface.TOP_PAD) / ph["line_h"])) + 1
+                if 1 <= ln <= ph["max_line"]:
+                    return (ph["stem_name"], ln)
+        return None
+
+    # -- Surface Cache ---------------------------------------------------------
+
+    def _get_suggest_stem_surface(
+        self,
+        snap: SuggestSnapshot,
+        stem: StemTrace,
+        col_w: float,
+        center_line: float,
+    ) -> _PreRenderedStemSurface:
+        surf_w = max(130, int(round(col_w)))
+        tier = _pick_code_tier(col_w)
+        page_idx, win_start, win_end = _PreRenderedStemSurface.page_bounds(
+            stem,
+            len(snap.trace.source_lines),
+            center_line,
+            expand_full_file=True,
+        )
+        if snap.suggestion_audible and snap.selected is not None:
+            source_tag = "sug"
+            trace_key = f"{snap.selected.id}:{snap.selected.rendered_at or ''}:{id(snap.trace)}"
+            line_status: Optional[Dict[str, Any]] = snap.line_status
+        else:
+            source_tag = "orig"
+            trace_key = f"orig:{self.controller.baseline_sha or id(snap.trace)}"
+            line_status = None
+
+        key = (source_tag, trace_key, stem.name, surf_w, tier, page_idx)
+        cached = self._stem_surfaces.get(key)
+        if cached is not None:
+            self._stem_surfaces.move_to_end(key)
+            return cached
+
+        stale_keys = [
+            k
+            for k in self._stem_surfaces
+            if k[0] == source_tag and k[1] == trace_key and k[2] == stem.name and (k[3] != surf_w or k[4] != tier)
+        ]
+        for sk in stale_keys:
+            self._stem_surfaces.pop(sk).destroy()
+
+        built = _PreRenderedStemSurface(
+            self.cp,
+            snap.trace,
+            stem,
+            surf_w,
+            tier,
+            win_start,
+            win_end,
+            line_status=line_status,
+        )
+        self._stem_surfaces[key] = built
+        while len(self._stem_surfaces) > self.MAX_CACHED_STEM_SURFACES:
+            _old_k, old_surf = self._stem_surfaces.popitem(last=False)
+            old_surf.destroy()
+        return built
+
+    # -- Full Frame Render -----------------------------------------------------
+
+    def render_frame(self, queued_seconds: float = 0.0) -> SuggestSnapshot:
+        snap = self.controller.snapshot(queued_seconds=queued_seconds)
+        self._last_snap = snap
+
+        cur_sel_id = snap.selected.id if snap.selected is not None else None
+        if cur_sel_id != self._last_selected_id:
+            self._last_selected_id = cur_sel_id
+            self._rationale_scroll_px = 0.0
+            self._diff_scroll_px = 0.0
+            self._stem_wheel_offset.clear()
+            self.diff_stem_page_offset = 0
+
+        c = self.cp.cairo
+        ctx = self._ctx
+        W = float(self.logical_w)
+        H = float(self.logical_h)
+        sx = self.phys_w / W
+        sy = self.phys_h / H
+
+        self.region_pill_rects.clear()
+        self.suggestion_row_rects.clear()
+        self.decision_btn_rects.clear()
+        self.diff_stem_pill_rects.clear()
+        self.stem_panel_hit.clear()
+        self.diff_toggle_rect = (0.0, 0.0, 0.0, 0.0)
+        self.diff_view_rect = (0.0, 0.0, 0.0, 0.0)
+
+        compact = W < 960.0 or H < 600.0
+        margin = 10.0 if compact else 16.0
+        gap = 10.0 if compact else 14.0
+
+        # Check whether any two suggestion regions overlap on the timeline
+        has_region_overlap = False
+        if len(snap.suggestions) >= 2:
+            sorted_wins = sorted((s.start_s, s.effective_end_s) for s in snap.suggestions)
+            for idx_w in range(1, len(sorted_wins)):
+                if sorted_wins[idx_w][0] < sorted_wins[idx_w - 1][1] - 0.05:
+                    has_region_overlap = True
+                    break
+
+        top_h = (96.0 if has_region_overlap else 88.0) if compact else (112.0 if has_region_overlap else 102.0)
+        footer_h = 26.0 if compact else 32.0
+        body_y = top_h + gap
+        footer_y = H - footer_h
+        body_h = max(140.0, footer_y - body_y - (8.0 if compact else 10.0))
+
+        sidebar_w = max(205.0, min(520.0, round((W - 2.0 * margin - gap) * 0.32)))
+        sidebar_x = margin
+        code_x = sidebar_x + sidebar_w + gap
+        code_w = max(220.0, W - margin - code_x)
+
+        c.cairo_save(ctx)
+        try:
+            c.cairo_scale(ctx, sx, sy)
+            c.cairo_set_source_rgb(ctx, *C_BG)
+            c.cairo_paint(ctx)
+
+            self._draw_top_transport_and_timeline(
+                snap, W, top_h, margin, compact, has_region_overlap
+            )
+            self._draw_sidebar(snap, sidebar_x, body_y, sidebar_w, body_h, compact)
+            self._draw_code_zone(snap, code_x, body_y, code_w, body_h, compact)
+            self._draw_footer_bar(snap, 0.0, footer_y, W, footer_h, margin)
+
+            c.cairo_surface_flush(self._surf)
+        finally:
+            c.cairo_restore(ctx)
+        return snap
+
+    def _draw_top_transport_and_timeline(
+        self,
+        snap: SuggestSnapshot,
+        W: float,
+        top_h: float,
+        margin: float,
+        compact: bool,
+        has_region_overlap: bool,
+    ) -> None:
+        c = self.cp.cairo
+        ctx = self._ctx
+
+        c.cairo_set_source_rgb(ctx, *C_HEADER)
+        c.cairo_rectangle(ctx, 0.0, 0.0, W, top_h)
+        c.cairo_fill(ctx)
+        c.cairo_set_source_rgb(ctx, *C_BORDER)
+        c.cairo_set_line_width(ctx, 1.0)
+        c.cairo_move_to(ctx, 0.0, top_h + 0.5)
+        c.cairo_line_to(ctx, W, top_h + 0.5)
+        c.cairo_stroke(ctx)
+
+        row1_y = 6.0 if compact else 8.0
+        pill_h = 22.0 if compact else 25.0
+
+        # 1. Play / Pause pill (left)
+        play_lbl = "▶ PLAYING" if snap.playing else ("⇄ SCRUB" if snap.scrubbing else "⏸ PAUSED")
+        p_col = C_GOLD if snap.playing else (C_TEAL if snap.scrubbing else C_MUTED)
+        pw_t, _ = self._text_size(play_lbl, self._f_xs if compact else self._f_sm)
+        play_w = pw_t + (14.0 if compact else 18.0)
+        self.play_btn_rect = (margin, row1_y, play_w, pill_h)
+        self._rounded_rect(margin, row1_y, play_w, pill_h, 5.0)
+        if snap.playing:
+            c.cairo_set_source_rgba(ctx, p_col[0], p_col[1], p_col[2], 0.92)
+            c.cairo_fill(ctx)
+            self._text(
+                margin + play_w * 0.5,
+                row1_y + 4.0,
+                play_lbl,
+                self._f_xs if compact else self._f_sm,
+                (*C_BG, 1.0),
+                align="center",
+            )
+        else:
+            c.cairo_set_source_rgba(ctx, 0.11, 0.13, 0.20, 0.95)
+            c.cairo_fill_preserve(ctx)
+            c.cairo_set_source_rgba(ctx, p_col[0], p_col[1], p_col[2], 0.78)
+            c.cairo_set_line_width(ctx, 1.0)
+            c.cairo_stroke(ctx)
+            self._text(
+                margin + play_w * 0.5,
+                row1_y + 4.0,
+                play_lbl,
+                self._f_xs if compact else self._f_sm,
+                (*p_col, 0.96),
+                align="center",
+            )
+
+        # 2. Copy Ref button + Timestamp (far right)
+        copy_lbl = "Copy Ref"
+        cw_t, _ = self._text_size(copy_lbl, self._f_xs)
+        copy_w = cw_t + 16.0
+        copy_x = W - margin - copy_w
+        self.copy_btn_rect = (copy_x, row1_y, copy_w, pill_h)
+        self._rounded_rect(copy_x, row1_y, copy_w, pill_h, 5.0)
+        c.cairo_set_source_rgba(ctx, 0.10, 0.13, 0.20, 0.95)
+        c.cairo_fill_preserve(ctx)
+        c.cairo_set_source_rgba(ctx, *C_BORDER, 0.90)
+        c.cairo_set_line_width(ctx, 1.0)
+        c.cairo_stroke(ctx)
+        self._text(
+            copy_x + copy_w * 0.5,
+            row1_y + (4.0 if compact else 5.0),
+            copy_lbl,
+            self._f_xs,
+            (*C_MUTED, 0.95),
+            align="center",
+        )
+
+        time_txt = f"{format_mmss(snap.position_seconds)} / {format_mmss(snap.total_seconds)}"
+        tw_time, _ = self._text(
+            copy_x - 10.0,
+            row1_y + (3.5 if compact else 4.0),
+            time_txt,
+            self._f_xs if compact else self._f_md,
+            (*C_IVORY, 0.96),
+            align="right",
+        )
+        right_limit = copy_x - 10.0 - tw_time - 12.0
+
+        # 3. Prominent ORIGINAL vs SUGGESTION mode pill (clickable, right of center)
+        if snap.suggestion_audible:
+            mode_lbl = "● SUGGESTION ACTIVE [Tab]" if not compact else "● SUG ACTIVE"
+            m_fill = (0.14, 0.64, 0.42, 0.96)
+            m_border = (*C_GREEN, 1.0)
+            m_fg = (*C_BG, 1.0)
+        elif snap.source_mode == "suggestion":
+            if snap.selected is not None:
+                mode_lbl = "◎ SUGGESTION ARMED [Tab]" if not compact else "◎ SUG ARMED"
+                m_fill = (0.08, 0.16, 0.20, 0.95)
+                m_border = (*C_TEAL, 0.90)
+                m_fg = (*C_TEAL, 0.98)
+            else:
+                mode_lbl = "○ ORIGINAL (0 suggestions)" if not compact else "○ ORIGINAL"
+                m_fill = (0.10, 0.12, 0.18, 0.92)
+                m_border = (*C_BORDER, 0.80)
+                m_fg = (*C_MUTED, 0.90)
+        else:
+            mode_lbl = "◉ ORIGINAL (BYPASS) [Tab]" if not compact else "◉ ORIGINAL"
+            m_fill = (0.17, 0.14, 0.09, 0.95)
+            m_border = (*C_GOLD, 0.92)
+            m_fg = (*C_GOLD, 0.98)
+
+        mw_t, _ = self._text_size(mode_lbl, self._f_xs if compact else self._f_sm)
+        mode_w = mw_t + (18.0 if compact else 24.0)
+        mode_x = max(margin + play_w + 80.0, right_limit - mode_w)
+        self.mode_pill_rect = (mode_x, row1_y, mode_w, pill_h)
+        self._rounded_rect(mode_x, row1_y, mode_w, pill_h, 6.0)
+        c.cairo_set_source_rgba(ctx, *m_fill)
+        c.cairo_fill_preserve(ctx)
+        c.cairo_set_source_rgba(ctx, *m_border)
+        c.cairo_set_line_width(ctx, 1.4 if snap.suggestion_audible else 1.1)
+        c.cairo_stroke(ctx)
+        self._text(
+            mode_x + mode_w * 0.5,
+            row1_y + 4.0,
+            mode_lbl,
+            self._f_xs if compact else self._f_sm,
+            m_fg,
+            align="center",
+        )
+
+        # 4. Track Title + Bar / Beat / BPM / Meter / Section readout (between play pill & mode pill)
+        info_x = margin + play_w + 10.0
+        avail_info_w = max(40.0, mode_x - info_x - 10.0)
+        title_max_w = min(avail_info_w * 0.34, 240.0)
+        tw_title, _ = self._text(
+            info_x,
+            row1_y + (3.0 if compact else 2.0),
+            snap.title,
+            self._f_md if compact else self._f_title,
+            (*C_GOLD, 0.96),
+            max_w=max(36.0, title_max_w),
+        )
+
+        pos = snap.position
+        sec_part = f"  ·  {snap.section.name}" if snap.section is not None else ""
+        pos_txt = (
+            f"Bar {pos.bar} Beat {format_beat_in_bar(pos)}  ·  "
+            f"{pos.bpm:.0f} BPM  ·  {pos.ts_num}/{pos.ts_den}{sec_part}"
+        )
+        rem_meta_w = avail_info_w - tw_title - 12.0
+        if rem_meta_w >= 60.0:
+            self._text(
+                info_x + tw_title + 12.0,
+                row1_y + (4.5 if compact else 5.0),
+                pos_txt,
+                self._f_xs if compact else self._f_sm,
+                (*C_IVORY, 0.92),
+                max_w=rem_meta_w,
+            )
+
+        # 5. Full-Song Suggestion Region Band + Scrubber Track
+        bar_x = margin
+        bar_w = max(80.0, W - 2.0 * margin)
+        total_dur = max(0.001, snap.total_seconds)
+
+        region_top = row1_y + pill_h + (6.0 if compact else 8.0)
+        band_h = (28.0 if has_region_overlap else 20.0) if compact else (32.0 if has_region_overlap else 22.0)
+        track_h = 10.0 if compact else 12.0
+        track_y = region_top + band_h + (7.0 if compact else 8.0)
+        self.scrubber_rect = (bar_x, track_y - 3.0, bar_w, track_h + 6.0)
+
+        # Subtle background lane behind suggestion region pills
+        self._rounded_rect(bar_x, region_top, bar_w, band_h, 4.0)
+        c.cairo_set_source_rgba(ctx, 0.075, 0.085, 0.125, 0.85)
+        c.cairo_fill(ctx)
+
+        # Subtle section ticks inside region lane
+        for sec in snap.trace.sections:
+            if 0.0 < sec.start_sec < total_dur:
+                sx_sec = bar_x + (sec.start_sec / total_dur) * bar_w
+                c.cairo_set_source_rgba(ctx, *C_BORDER, 0.65)
+                c.cairo_set_line_width(ctx, 0.8)
+                c.cairo_move_to(ctx, sx_sec, region_top + 1.0)
+                c.cairo_line_to(ctx, sx_sec, region_top + band_h - 1.0)
+                c.cairo_stroke(ctx)
+
+        # 3s pre-roll bracket for the selected suggestion
+        sel = snap.selected
+        if sel is not None:
+            pre_s = max(0.0, sel.start_s - self.controller.DEFAULT_PREROLL_SECONDS)
+            if sel.start_s > pre_s + 0.05:
+                px0 = bar_x + (pre_s / total_dur) * bar_w
+                px1 = bar_x + (min(total_dur, sel.start_s) / total_dur) * bar_w
+                dash_pre = (ctypes.c_double * 2)(3.0, 2.5)
+                c.cairo_save(ctx)
+                c.cairo_set_dash(ctx, dash_pre, 2, 0.0)
+                c.cairo_set_source_rgba(ctx, *C_TEAL, 0.55)
+                c.cairo_set_line_width(ctx, 1.0)
+                mid_py = region_top + band_h * 0.5
+                c.cairo_move_to(ctx, px0, mid_py)
+                c.cairo_line_to(ctx, px1, mid_py)
+                c.cairo_move_to(ctx, px0, region_top + 3.0)
+                c.cairo_line_to(ctx, px0, region_top + band_h - 3.0)
+                c.cairo_stroke(ctx)
+                c.cairo_restore(ctx)
+
+        # Suggestion [start_s, effective_end_s] clickable region pills (assign lanes in start_s order, draw selected last)
+        if snap.suggestions:
+            row_edges = [-1e9, -1e9]
+            pill_specs: List[Tuple[bool, int, SuggestionItem, float, float, float, float]] = []
+            sub_h = (band_h - 3.0) * 0.5 if has_region_overlap else band_h
+            ordered_items = sorted(
+                snap.suggestions,
+                key=lambda it: (it.start_s, it.effective_end_s, it.index),
+            )
+            for order_i, item in enumerate(ordered_items):
+                x0 = bar_x + (max(0.0, min(total_dur, item.start_s)) / total_dur) * bar_w
+                x1 = bar_x + (max(0.0, min(total_dur, item.effective_end_s)) / total_dur) * bar_w
+                pw_r = min(max(10.0, x1 - x0), (bar_x + bar_w) - x0)
+                if has_region_overlap:
+                    r_slot = 0 if x0 >= row_edges[0] + 3.0 else 1
+                    row_edges[r_slot] = max(row_edges[r_slot], x0 + pw_r)
+                    py_r = region_top + r_slot * (sub_h + 2.0)
+                else:
+                    py_r = region_top
+                pill_specs.append((item.index == snap.selected_index, order_i, item, x0, py_r, pw_r, sub_h))
+
+            hx, hy = self.hover_xy if self.hover_xy is not None else (-1e9, -1e9)
+            for is_sel, _order_i, item, x0, py_r, pw_r, ph_r in sorted(
+                pill_specs, key=lambda t: (t[0], t[1])
+            ):
+                col, sym = _decision_palette(item.status)
+                is_hov = x0 <= hx <= x0 + pw_r and py_r <= hy <= py_r + ph_r
+                self._rounded_rect(x0, py_r, pw_r, ph_r, 4.0)
+                tint_w = 0.34 if is_sel else (0.25 if is_hov else 0.17)
+                bg_r = C_PANEL[0] * (1.0 - tint_w) + col[0] * tint_w
+                bg_g = C_PANEL[1] * (1.0 - tint_w) + col[1] * tint_w
+                bg_b = C_PANEL[2] * (1.0 - tint_w) + col[2] * tint_w
+                c.cairo_set_source_rgba(ctx, bg_r, bg_g, bg_b, 0.98)
+                c.cairo_fill_preserve(ctx)
+                stroke_col = C_IVORY if (is_sel and snap.suggestion_audible) else col
+                c.cairo_set_source_rgba(ctx, stroke_col[0], stroke_col[1], stroke_col[2], 0.98 if is_sel else 0.72)
+                c.cairo_set_line_width(ctx, 1.8 if is_sel else 1.0)
+                c.cairo_stroke(ctx)
+
+                if pw_r >= 24.0 and ph_r >= 12.0:
+                    lbl_p = f"{sym} {item.title}" if pw_r >= 68.0 else f"{sym}"
+                    self._text(
+                        x0 + 5.0,
+                        py_r + max(0.5, (ph_r - 13.0) * 0.5),
+                        lbl_p,
+                        self._f_xs,
+                        (*(C_IVORY if is_sel else col), 0.98 if is_sel else 0.88),
+                        max_w=max(10.0, pw_r - 8.0),
+                    )
+
+                self.region_pill_rects.append({
+                    "rect": (x0, py_r, pw_r, ph_r),
+                    "index": item.index,
+                    "id": item.id,
+                    "status": item.status,
+                    "start_s": item.start_s,
+                    "end_s": item.effective_end_s,
+                })
+        else:
+            self._text(
+                bar_x + 8.0,
+                region_top + 3.0,
+                "No suggestion markers yet — full-song baseline timeline",
+                self._f_xs,
+                (*C_DIM, 0.90),
+                max_w=bar_w - 16.0,
+            )
+
+        # Scrubber track
+        self._rounded_rect(bar_x, track_y, bar_w, track_h, 5.0)
+        c.cairo_set_source_rgba(ctx, 0.11, 0.13, 0.20, 0.98)
+        c.cairo_fill_preserve(ctx)
+        c.cairo_set_source_rgba(ctx, *C_BORDER, 0.90)
+        c.cairo_set_line_width(ctx, 1.0)
+        c.cairo_stroke(ctx)
+
+        # Highlight selected suggestion's [start_s, effective_end_s] window directly on scrubber
+        if sel is not None:
+            sx0 = bar_x + (max(0.0, min(total_dur, sel.start_s)) / total_dur) * bar_w
+            sx1 = bar_x + (max(0.0, min(total_dur, sel.effective_end_s)) / total_dur) * bar_w
+            if sx1 > sx0 + 1.0:
+                w_col = C_GREEN if snap.suggestion_audible else C_TEAL
+                c.cairo_set_source_rgba(ctx, w_col[0], w_col[1], w_col[2], 0.36 if snap.suggestion_audible else 0.22)
+                c.cairo_rectangle(ctx, sx0, track_y + 1.0, sx1 - sx0, track_h - 2.0)
+                c.cairo_fill(ctx)
+
+        prog_frac = max(0.0, min(1.0, snap.position_seconds / total_dur))
+        prog_w = prog_frac * bar_w
+        if prog_w > 1.5:
+            p_bar_col = C_GREEN if snap.suggestion_audible else C_GOLD
+            self._rounded_rect(bar_x, track_y, max(track_h, prog_w), track_h, 5.0)
+            c.cairo_set_source_rgba(ctx, p_bar_col[0], p_bar_col[1], p_bar_col[2], 0.92)
+            c.cairo_fill(ctx)
+
+        # Distinct vertical change marker at selected.start_s
+        if sel is not None:
+            mark_x = bar_x + (max(0.0, min(total_dur, sel.start_s)) / total_dur) * bar_w
+            mark_col = C_GREEN if snap.suggestion_audible else C_GOLD
+            c.cairo_set_source_rgba(ctx, mark_col[0], mark_col[1], mark_col[2], 0.98)
+            c.cairo_set_line_width(ctx, 2.0)
+            c.cairo_move_to(ctx, mark_x, region_top - 1.0)
+            c.cairo_line_to(ctx, mark_x, track_y + track_h + 2.0)
+            c.cairo_stroke(ctx)
+
+        # Playhead knob
+        knob_x = bar_x + prog_w
+        knob_y = track_y + track_h * 0.5
+        c.cairo_set_source_rgba(ctx, *C_IVORY, 0.98)
+        c.cairo_arc(ctx, knob_x, knob_y, 6.8 if snap.scrubbing else 5.8, 0.0, 2.0 * math.pi)
+        c.cairo_fill_preserve(ctx)
+        c.cairo_set_source_rgba(ctx, *C_BG, 0.92)
+        c.cairo_set_line_width(ctx, 1.6)
+        c.cairo_stroke(ctx)
+
+    def _draw_sidebar(
+        self,
+        snap: SuggestSnapshot,
+        sx: float,
+        sy: float,
+        sw: float,
+        sh: float,
+        compact: bool,
+    ) -> None:
+        c = self.cp.cairo
+        ctx = self._ctx
+        self.sidebar_rect = (sx, sy, sw, sh)
+
+        if not snap.suggestions:
+            self.suggestion_list_rect = (sx, sy, sw, sh)
+            self.rationale_rect = (0.0, 0.0, 0.0, 0.0)
+            self._panel_box(sx, sy, sw, sh, hdr_h=34.0)
+            self._text(sx + 14.0, sy + 9.0, "SUGGESTIONS (0)", self._f_md, (*C_IVORY, 0.95))
+            msg = (
+                "No rendered proposals in _suggestions/.\n\n"
+                "Ask your composing agent to propose a 10–20 s change "
+                "(mention 'monochord-suggest'), or render drafted items with:\n\n"
+                "  monochord suggest render --all\n\n"
+                "Press [Space] to listen to the baseline track or [r] to reload."
+            )
+            self._wrapped_text(
+                sx + 14.0,
+                sy + 48.0,
+                msg,
+                self._f_xs if compact else self._f_sm,
+                (*C_MUTED, 0.92),
+                max_w=sw - 28.0,
+            )
+            return
+
+        sub_gap = 8.0 if compact else 10.0
+        list_h = max(110.0, round((sh - sub_gap) * 0.45))
+        rat_y = sy + list_h + sub_gap
+        rat_h = max(90.0, sh - list_h - sub_gap)
+        self.suggestion_list_rect = (sx, sy, sw, list_h)
+        self.rationale_rect = (sx, rat_y, sw, rat_h)
+
+        # -- Top Box: Suggestion List --
+        hdr_h = 30.0 if compact else 34.0
+        self._panel_box(sx, sy, sw, list_h, hdr_h=hdr_h)
+        self._text(sx + 12.0, sy + (7.0 if compact else 9.0), "SUGGESTIONS", self._f_xs if compact else self._f_md, (*C_IVORY, 0.95))
+
+        n_acc = sum(1 for s in snap.suggestions if s.status == "accepted")
+        n_rej = sum(1 for s in snap.suggestions if s.status == "rejected")
+        n_pend = len(snap.suggestions) - n_acc - n_rej
+        counts_txt = f"✔ {n_acc}  ✘ {n_rej}  · {n_pend}"
+        self._text(
+            sx + sw - 12.0,
+            sy + (8.0 if compact else 10.0),
+            counts_txt,
+            self._f_xs,
+            (*C_MUTED, 0.92),
+            align="right",
+            max_w=max(40.0, sw - 130.0),
+        )
+
+        row_h = 38.0 if compact else 46.0
+        vp_y = sy + hdr_h + 2.0
+        vp_h = max(20.0, list_h - hdr_h - 4.0)
+        total_list_h = len(snap.suggestions) * row_h
+        self._list_max_scroll_px = max(0.0, total_list_h - vp_h)
+
+        if snap.selected_index != self._last_auto_sel_idx and snap.selected_index >= 0:
+            self._last_auto_sel_idx = snap.selected_index
+            sel_top = snap.selected_index * row_h
+            sel_bot = sel_top + row_h
+            if sel_top < self._list_scroll_px:
+                self._list_scroll_px = sel_top
+            elif sel_bot > self._list_scroll_px + vp_h:
+                self._list_scroll_px = sel_bot - vp_h
+        self._list_scroll_px = max(0.0, min(self._list_max_scroll_px, self._list_scroll_px))
+
+        hx, hy = self.hover_xy if self.hover_xy is not None else (-1e9, -1e9)
+        c.cairo_save(ctx)
+        c.cairo_rectangle(ctx, sx + 2.0, vp_y, sw - 4.0, vp_h)
+        c.cairo_clip(ctx)
+        for item in snap.suggestions:
+            ry = vp_y + item.index * row_h - self._list_scroll_px
+            if ry + row_h < vp_y or ry > vp_y + vp_h:
+                continue
+            is_sel = item.index == snap.selected_index
+            col, sym = _decision_palette(item.status)
+            vis_y0 = max(vp_y, ry)
+            vis_y1 = min(vp_y + vp_h, ry + row_h)
+            row_rect = (sx + 4.0, vis_y0, sw - 8.0, max(1.0, vis_y1 - vis_y0))
+            is_hov = self._pt_in_rect(hx, hy, row_rect)
+
+            if is_sel or is_hov:
+                self._rounded_rect(sx + 4.0, ry + 1.5, sw - 8.0, row_h - 3.0, 5.0)
+                c.cairo_set_source_rgba(
+                    ctx,
+                    *(0.13, 0.16, 0.25, 0.96) if is_sel else (0.09, 0.11, 0.17, 0.85),
+                )
+                c.cairo_fill(ctx)
+            if is_sel:
+                c.cairo_set_source_rgba(ctx, col[0], col[1], col[2], 0.96)
+                c.cairo_rectangle(ctx, sx + 5.0, ry + 4.0, 3.2, row_h - 8.0)
+                c.cairo_fill(ctx)
+
+            # Status glyph + Title + Audition [▶] pill
+            play_btn_w = 22.0 if compact else 26.0
+            play_btn_h = 18.0 if compact else 20.0
+            play_bx = sx + sw - 10.0 - play_btn_w
+            play_by = ry + (row_h - play_btn_h) * 0.5
+            play_rect = (play_bx, max(vp_y, play_by), play_btn_w, min(play_btn_h, max(1.0, vis_y1 - max(vp_y, play_by))))
+
+            self._rounded_rect(play_bx, play_by, play_btn_w, play_btn_h, 4.0)
+            c.cairo_set_source_rgba(ctx, 0.12, 0.16, 0.24, 0.92)
+            c.cairo_fill_preserve(ctx)
+            c.cairo_set_source_rgba(ctx, *(C_GREEN if (is_sel and snap.suggestion_audible) else C_BORDER), 0.85)
+            c.cairo_set_line_width(ctx, 0.9)
+            c.cairo_stroke(ctx)
+            self._text(
+                play_bx + play_btn_w * 0.5,
+                play_by + (2.0 if compact else 3.0),
+                "▶",
+                self._f_xs,
+                (*(C_GREEN if (is_sel and snap.suggestion_audible) else C_TEAL), 0.95),
+                align="center",
+            )
+
+            self._text(sx + 13.0, ry + 4.0, sym, self._f_sm, (*col, 0.98))
+            self._text(
+                sx + 27.0,
+                ry + 4.0,
+                item.title,
+                self._f_xs if compact else self._f_sm,
+                (*(C_IVORY if is_sel else C_MUTED), 0.98 if is_sel else 0.88),
+                max_w=max(30.0, play_bx - (sx + 32.0)),
+            )
+
+            sub_parts = [f"{item.id}  ·  {format_mmss(item.start_s, False)} (+{item.duration_s:g}s)"]
+            if not item.timing_matches:
+                sub_parts.append("Δtime")
+            if item.stale:
+                sub_parts.append("STALE")
+            sub_col = C_AMBER if (item.stale or not item.timing_matches) else C_DIM
+            self._text(
+                sx + 27.0,
+                ry + (20.0 if compact else 24.0),
+                "  ·  ".join(sub_parts),
+                self._f_xs,
+                (*sub_col, 0.92),
+                max_w=max(30.0, play_bx - (sx + 32.0)),
+            )
+
+            self.suggestion_row_rects.append({
+                "rect": row_rect,
+                "play_rect": play_rect,
+                "index": item.index,
+                "id": item.id,
+            })
+        c.cairo_restore(ctx)
+
+        # -- Bottom Box: Selected Suggestion Rationale & Decision Controls --
+        sel = snap.selected
+        if sel is None:
+            return
+        self._panel_box(sx, rat_y, sw, rat_h, hdr_h=hdr_h)
+        st_col, st_sym = _decision_palette(sel.status)
+        st_lbl = f"{st_sym} {sel.status.upper()}"
+        self._text(
+            sx + 12.0,
+            rat_y + (8.0 if compact else 9.0),
+            st_lbl,
+            self._f_xs if compact else self._f_sm,
+            (*st_col, 0.98),
+            max_w=max(40.0, sw * 0.42),
+        )
+
+        # Clickable [y] [x] [u] decision pills in rationale header
+        btn_cur_x = sx + sw - 10.0
+        for b_status, b_lbl, b_col in (
+            ("pending", "u", C_GOLD),
+            ("rejected", "x Reject" if not compact else "x", C_CORAL),
+            ("accepted", "y Accept" if not compact else "y", C_GREEN),
+        ):
+            btw, _ = self._text_size(b_lbl, self._f_xs)
+            bw = btw + 12.0
+            bx = btn_cur_x - bw
+            by = rat_y + (hdr_h - 20.0) * 0.5
+            is_active_dec = sel.status == b_status
+            self._rounded_rect(bx, by, bw, 20.0, 4.0)
+            c.cairo_set_source_rgba(
+                ctx,
+                *(b_col[0] * 0.22 + 0.06, b_col[1] * 0.22 + 0.06, b_col[2] * 0.22 + 0.08, 0.96)
+                if is_active_dec
+                else (0.10, 0.12, 0.18, 0.90),
+            )
+            c.cairo_fill_preserve(ctx)
+            c.cairo_set_source_rgba(ctx, *(b_col if is_active_dec else C_BORDER), 0.90 if is_active_dec else 0.70)
+            c.cairo_set_line_width(ctx, 1.1 if is_active_dec else 0.85)
+            c.cairo_stroke(ctx)
+            self._text(
+                bx + bw * 0.5,
+                by + 3.0,
+                b_lbl,
+                self._f_xs,
+                (*(b_col if is_active_dec else C_MUTED), 0.96),
+                align="center",
+            )
+            self.decision_btn_rects.append({"rect": (bx, by, bw, 20.0), "status": b_status})
+            btn_cur_x = bx - 5.0
+
+        # Scrollable wrapped rationale text
+        rv_x = sx + 12.0
+        rv_y = rat_y + hdr_h + 6.0
+        rv_w = max(40.0, sw - 24.0)
+        rv_h = max(20.0, rat_h - hdr_h - 10.0)
+
+        blocks: List[Tuple[str, int, Tuple[float, float, float, float], float]] = []
+        blocks.append((sel.title, self._f_sm if compact else self._f_md, (*C_IVORY, 0.98), 6.0))
+
+        meta_bits = [f"Window {format_mmss(sel.start_s)}–{format_mmss(sel.effective_end_s)} ({sel.duration_s:g}s)"]
+        if sel.section:
+            meta_bits.append(f"Section: {sel.section}")
+        if sel.scope:
+            meta_bits.append(f"Scope: {sel.scope}")
+        stems_lbl = ", ".join(sel.diff_stems) if sel.diff_stems else "top-level / helpers"
+        meta_bits.append(f"Stems: {stems_lbl}")
+        blocks.append((" · ".join(meta_bits), self._f_xs, (*C_TEAL, 0.92), 8.0))
+
+        if sel.stale:
+            blocks.append(("⚠ Stale: song.py was modified since this proposal was rendered.", self._f_xs, (*C_CORAL, 0.96), 6.0))
+        if not sel.timing_matches:
+            blocks.append(("Δ Timing altered: fades out and pauses cleanly at window end.", self._f_xs, (*C_AMBER, 0.95), 6.0))
+        for w_msg in sel.warnings:
+            blocks.append((f"Note: {w_msg}", self._f_xs, (*C_AMBER, 0.90), 5.0))
+
+        blocks.append(("SUMMARY", self._f_xs, (*C_GOLD, 0.92), 2.0))
+        blocks.append((sel.summary, self._f_xs if compact else self._f_sm, (*C_IVORY, 0.92), 8.0))
+        blocks.append(("RATIONALE", self._f_xs, (*C_GOLD, 0.92), 2.0))
+        blocks.append((sel.rationale, self._f_xs if compact else self._f_sm, (*C_MUTED, 0.95), 8.0))
+        if sel.implementation:
+            blocks.append(("IMPLEMENTATION", self._f_xs, (*C_GOLD, 0.92), 2.0))
+            blocks.append((sel.implementation, self._f_xs, (*C_MUTED, 0.90), 4.0))
+
+        total_rat_h = 0.0
+        measured: List[Tuple[str, int, Tuple[float, float, float, float], int, float]] = []
+        for b_txt, b_font, b_rgba, b_pad in blocks:
+            _bw, bh = self._wrapped_text(rv_x, 0.0, b_txt, b_font, b_rgba, rv_w, draw=False)
+            measured.append((b_txt, b_font, b_rgba, bh, b_pad))
+            total_rat_h += bh + b_pad
+
+        self._rationale_max_scroll_px = max(0.0, total_rat_h - rv_h)
+        self._rationale_scroll_px = max(0.0, min(self._rationale_max_scroll_px, self._rationale_scroll_px))
+
+        c.cairo_save(ctx)
+        c.cairo_rectangle(ctx, sx + 2.0, rv_y, sw - 4.0, rv_h)
+        c.cairo_clip(ctx)
+        cur_by = rv_y - self._rationale_scroll_px
+        for b_txt, b_font, b_rgba, bh, b_pad in measured:
+            if cur_by + bh >= rv_y - 4.0 and cur_by <= rv_y + rv_h + 4.0:
+                self._wrapped_text(rv_x, cur_by, b_txt, b_font, b_rgba, rv_w, draw=True)
+            cur_by += bh + b_pad
+        c.cairo_restore(ctx)
+
+    def _draw_code_zone(
+        self,
+        snap: SuggestSnapshot,
+        cx: float,
+        cy: float,
+        cw: float,
+        ch: float,
+        compact: bool,
+    ) -> None:
+        c = self.cp.cairo
+        ctx = self._ctx
+        self.code_area_rect = (cx, cy, cw, ch)
+
+        if snap.selected is None:
+            self._panel_box(cx, cy, cw, ch, hdr_h=34.0)
+            self._text(cx + 14.0, cy + 9.0, "DIFFED STEMS & PATCH VIEW", self._f_md, (*C_IVORY, 0.95))
+            script_nm = os.path.basename(snap.script_path)
+            info_line = (
+                f"{script_nm}  ·  {format_mmss(snap.baseline_seconds)}  ·  "
+                f"{len(snap.orig_trace.stems)} stem(s) in baseline"
+            )
+            mid_y = cy + ch * 0.42
+            self._text(cx + cw * 0.5, mid_y, info_line, self._f_md, (*C_GOLD, 0.95), align="center", max_w=cw - 40.0)
+            sub_line = "Unchanged stems are hidden by design. Generate suggestions to compare changed stems or unified diffs."
+            self._text(cx + cw * 0.5, mid_y + 28.0, sub_line, self._f_sm, (*C_MUTED, 0.88), align="center", max_w=cw - 40.0)
+            return
+
+        has_stems = self.has_audible_diff_stems(snap)
+        eff_diff = self.is_effective_diff_mode(snap)
+
+        # Top context bar inside Zone 3
+        bar_h = 30.0 if compact else 32.0
+        self._rounded_rect(cx, cy, cw, bar_h, 7.0)
+        c.cairo_set_source_rgb(ctx, *C_PANEL)
+        c.cairo_fill_preserve(ctx)
+        c.cairo_set_source_rgb(ctx, *C_BORDER)
+        c.cairo_set_line_width(ctx, 1.0)
+        c.cairo_stroke(ctx)
+
+        # Right-side [Diff (d)] / [Stems (d)] toggle button
+        if has_stems:
+            tog_lbl = "Stems [d]" if eff_diff else "Full Diff [d]"
+            tog_col = C_TEAL if eff_diff else C_GOLD
+        else:
+            tog_lbl = "Auto Diff (0 stem events)" if not compact else "Auto Diff"
+            tog_col = C_MUTED
+        ttw, _ = self._text_size(tog_lbl, self._f_xs)
+        tog_w = ttw + 16.0
+        tog_x = cx + cw - 8.0 - tog_w
+        tog_y = cy + (bar_h - 20.0) * 0.5
+        self.diff_toggle_rect = (tog_x, tog_y, tog_w, 20.0)
+        self._rounded_rect(tog_x, tog_y, tog_w, 20.0, 4.0)
+        c.cairo_set_source_rgba(ctx, 0.11, 0.14, 0.22, 0.95)
+        c.cairo_fill_preserve(ctx)
+        c.cairo_set_source_rgba(ctx, *tog_col, 0.85)
+        c.cairo_set_line_width(ctx, 1.0)
+        c.cairo_stroke(ctx)
+        self._text(tog_x + tog_w * 0.5, tog_y + 3.0, tog_lbl, self._f_xs, (*tog_col, 0.98), align="center")
+
+        # Left-side trace/diff status indicator
+        sel = snap.selected
+        if eff_diff:
+            hdr_txt = f"UNIFIED DIFF  ·  _suggestions/{sel.id}/song.diff"
+            hdr_col = C_TEAL
+        elif snap.suggestion_audible:
+            hdr_txt = f"SUGGESTION TRACE ({sel.id}/song.py)  ·  + added  ~ modified  ▸ deleted"
+            hdr_col = C_GREEN
+        else:
+            hdr_txt = f"ORIGINAL TRACE (song.py)  ·  only changed stems ({len(snap.diff_stems)})"
+            hdr_col = C_IVORY
+        self._text(
+            cx + 12.0,
+            cy + (7.5 if compact else 8.5),
+            hdr_txt,
+            self._f_xs,
+            (*hdr_col, 0.96),
+            max_w=max(40.0, tog_x - (cx + 20.0)),
+        )
+
+        content_y = cy + bar_h + (6.0 if compact else 8.0)
+        content_h = max(80.0, ch - bar_h - (6.0 if compact else 8.0))
+
+        if eff_diff:
+            self._draw_unified_diff_panel(snap, cx, content_y, cw, content_h, compact)
+        else:
+            self._draw_diff_stems_columns(snap, cx, content_y, cw, content_h, compact, tog_x)
+
+    def _draw_diff_stems_columns(
+        self,
+        snap: SuggestSnapshot,
+        cx: float,
+        cy: float,
+        cw: float,
+        ch: float,
+        compact: bool,
+        right_btn_x: float,
+    ) -> None:
+        stems = snap.diff_stems
+        states = snap.diff_stem_states
+        n_total = len(stems)
+        if n_total == 0:
+            return
+
+        max_cols = 2 if cw < 560.0 else (3 if cw < 820.0 else self.MAX_VISIBLE_DIFF_STEMS)
+        if n_total <= max_cols:
+            self.diff_stem_page_offset = 0
+            vis_indices = list(range(n_total))
+        else:
+            self.diff_stem_page_offset = self.diff_stem_page_offset % n_total
+            vis_indices = [(self.diff_stem_page_offset + i) % n_total for i in range(max_cols)]
+            # Pager pills in context bar just left of `right_btn_x`
+            pg_lbl = f"[{vis_indices[0] + 1}–{vis_indices[-1] + 1}/{n_total} ◀/▶]"
+            pw_pg, _ = self._text_size(pg_lbl, self._f_xs)
+            pg_w = pw_pg + 14.0
+            pg_x = right_btn_x - 8.0 - pg_w
+            pg_y = self.diff_toggle_rect[1]
+            if pg_x > cx + 180.0:
+                self._rounded_rect(pg_x, pg_y, pg_w, 20.0, 4.0)
+                self.cp.cairo.cairo_set_source_rgba(self._ctx, 0.10, 0.12, 0.19, 0.94)
+                self.cp.cairo.cairo_fill_preserve(self._ctx)
+                self.cp.cairo.cairo_set_source_rgba(self._ctx, *C_GOLD, 0.78)
+                self.cp.cairo.cairo_set_line_width(self._ctx, 0.9)
+                self.cp.cairo.cairo_stroke(self._ctx)
+                self._text(pg_x + pg_w * 0.5, pg_y + 3.0, pg_lbl, self._f_xs, (*C_GOLD, 0.95), align="center")
+                self.diff_stem_pill_rects.append({"rect": (pg_x, pg_y, pg_w, 20.0), "action": "next_page"})
+
+        n_vis = len(vis_indices)
+        col_gap = 8.0 if compact else 12.0
+        col_w = (cw - col_gap * (n_vis - 1)) / float(n_vis)
+
+        for slot_i, st_i in enumerate(vis_indices):
+            stem = stems[st_i]
+            state = states[st_i]
+            col_x = cx + slot_i * (col_w + col_gap)
+            color = STEM_COLORS[st_i % len(STEM_COLORS)]
+            self._draw_single_diff_stem_panel(
+                snap=snap,
+                stem=stem,
+                state=state,
+                color=color,
+                cx=col_x,
+                cy=cy,
+                cw=col_w,
+                ch=ch,
+            )
+
+    def _draw_single_diff_stem_panel(
+        self,
+        snap: SuggestSnapshot,
+        stem: StemTrace,
+        state: ActiveStemState,
+        color: Tuple[float, float, float],
+        cx: float,
+        cy: float,
+        cw: float,
+        ch: float,
+    ) -> None:
+        c = self.cp.cairo
+        ctx = self._ctx
+
+        src_tag = "sug" if snap.suggestion_audible else "orig"
+        sel_id = snap.selected.id if snap.selected is not None else "none"
+        scroll_key = (src_tag, sel_id, stem.name)
+
+        prev_e = self._stem_energy_smooth.get(stem.name, 0.0)
+        cur_e = state.level if state.level >= prev_e else (prev_e * 0.82 + state.level * 0.18)
+        self._stem_energy_smooth[stem.name] = cur_e
+
+        target_ln = 0.5 * (state.stmt_start + state.stmt_end)
+        prev_scroll = self._stem_scroll.get(scroll_key, target_ln)
+        if abs(target_ln - prev_scroll) > 60.0 or snap.scrubbing:
+            cur_scroll = target_ln
+        else:
+            cur_scroll = prev_scroll + (target_ln - prev_scroll) * 0.24
+        self._stem_scroll[scroll_key] = cur_scroll
+        eff_scroll = cur_scroll + self._stem_wheel_offset.get(stem.name, 0.0)
+
+        hdr_h = 32.0
+        self._panel_box(cx, cy, cw, ch, hdr_h=hdr_h)
+        if snap.suggestion_audible:
+            self._rounded_rect(cx, cy, cw, ch, 9.0)
+            c.cairo_set_source_rgba(ctx, *C_GREEN, 0.55)
+            c.cairo_set_line_width(ctx, 1.2)
+            c.cairo_stroke(ctx)
+
+        dot_col = C_GREEN if snap.suggestion_audible else color
+        dot_alpha = 0.98 if state.playing else 0.45
+        c.cairo_set_source_rgba(ctx, dot_col[0], dot_col[1], dot_col[2], dot_alpha)
+        c.cairo_arc(ctx, cx + 14.0, cy + 16.0, 4.0 if state.playing else 3.0, 0.0, 2.0 * math.pi)
+        c.cairo_fill(ctx)
+
+        tw_nm, _ = self._text(
+            cx + 24.0,
+            cy + 8.0,
+            stem.name,
+            self._f_md,
+            (*(color if state.playing else C_MUTED), 0.98 if state.playing else 0.80),
+            max_w=max(30.0, cw * 0.52),
+        )
+        line_lbl = f"L{state.line}" + ("" if state.playing else " · resting")
+        self._text(
+            cx + 24.0 + tw_nm + 8.0,
+            cy + 10.0,
+            line_lbl,
+            self._f_xs,
+            (*C_MUTED, 0.88 if state.playing else 0.55),
+            max_w=max(16.0, cw - tw_nm - 90.0),
+        )
+
+        meter_w = 40.0
+        meter_x = cx + cw - meter_w - 10.0
+        meter_y = cy + 13.0
+        if meter_x > cx + 70.0:
+            self._rounded_rect(meter_x, meter_y, meter_w, 6.0, 3.0)
+            c.cairo_set_source_rgba(ctx, 0.14, 0.16, 0.24, 0.9)
+            c.cairo_fill(ctx)
+            if cur_e > 0.02:
+                fill_w = max(3.0, min(meter_w, cur_e * meter_w))
+                self._rounded_rect(meter_x, meter_y, fill_w, 6.0, 3.0)
+                c.cairo_set_source_rgba(ctx, dot_col[0], dot_col[1], dot_col[2], 0.95)
+                c.cairo_fill(ctx)
+
+        surf_obj = self._get_suggest_stem_surface(snap, stem, cw - 4.0, eff_scroll)
+        lh = float(surf_obj.line_h)
+        vp_x, vp_y = cx + 2.0, cy + hdr_h + 2.0
+        vp_w, vp_h = max(20.0, cw - 4.0), max(20.0, ch - hdr_h - 4.0)
+
+        anchor_y = vp_y + vp_h * 0.42
+        rel_idx = eff_scroll - surf_obj.start_line
+        offset_y = anchor_y - (_PreRenderedStemSurface.TOP_PAD + (rel_idx + 0.5) * lh)
+
+        self.stem_panel_hit.append({
+            "stem_name": stem.name,
+            "source_tag": src_tag,
+            "rect": (cx, cy, cw, ch),
+            "vp_rect": (vp_x, vp_y, vp_w, vp_h),
+            "offset_y": offset_y - (surf_obj.start_line - 1) * lh,
+            "line_h": lh,
+            "max_line": len(snap.trace.source_lines),
+        })
+
+        c.cairo_save(ctx)
+        c.cairo_rectangle(ctx, vp_x, vp_y, vp_w, vp_h)
+        c.cairo_clip(ctx)
+
+        # Active AST statement highlight box
+        s0_rel = state.stmt_start - surf_obj.start_line
+        s1_rel = state.stmt_end - surf_obj.start_line
+        y0 = offset_y + _PreRenderedStemSurface.TOP_PAD + s0_rel * lh - 1.5
+        y1 = offset_y + _PreRenderedStemSurface.TOP_PAD + (s1_rel + 1) * lh + 1.5
+        strength = 1.0 if state.playing else 0.35
+        if y1 >= vp_y and y0 <= vp_y + vp_h:
+            c.cairo_set_source_rgba(ctx, color[0], color[1], color[2], 0.12 * strength + 0.02)
+            c.cairo_rectangle(ctx, vp_x, y0, vp_w, y1 - y0)
+            c.cairo_fill(ctx)
+            c.cairo_set_source_rgba(ctx, color[0], color[1], color[2], 0.90 * strength)
+            c.cairo_rectangle(ctx, vp_x + 4.5, y0, 3.0 if state.playing else 2.0, y1 - y0)
+            c.cairo_fill(ctx)
+
+        c.cairo_set_source_surface(ctx, surf_obj.surf, vp_x, offset_y)
+        c.cairo_paint(ctx)
+
+        if not state.playing:
+            c.cairo_set_source_rgba(ctx, C_PANEL[0], C_PANEL[1], C_PANEL[2], 0.26)
+            c.cairo_rectangle(ctx, vp_x, vp_y, vp_w, vp_h)
+            c.cairo_fill(ctx)
+
+        for ya, yb, a0, a1 in (
+            (vp_y, vp_y + 22.0, 0.92, 0.0),
+            (vp_y + vp_h - 24.0, vp_y + vp_h, 0.0, 0.92),
+        ):
+            grad = c.cairo_pattern_create_linear(0.0, ya, 0.0, yb)
+            c.cairo_pattern_add_color_stop_rgba(grad, 0.0, C_PANEL[0], C_PANEL[1], C_PANEL[2], a0)
+            c.cairo_pattern_add_color_stop_rgba(grad, 1.0, C_PANEL[0], C_PANEL[1], C_PANEL[2], a1)
+            c.cairo_set_source(ctx, grad)
+            c.cairo_rectangle(ctx, vp_x, ya, vp_w, yb - ya)
+            c.cairo_fill(ctx)
+            c.cairo_pattern_destroy(grad)
+
+        c.cairo_restore(ctx)
+
+    def _draw_unified_diff_panel(
+        self,
+        snap: SuggestSnapshot,
+        cx: float,
+        cy: float,
+        cw: float,
+        ch: float,
+        compact: bool,
+    ) -> None:
+        c = self.cp.cairo
+        ctx = self._ctx
+
+        hdr_h = 30.0 if compact else 32.0
+        self._panel_box(cx, cy, cw, ch, hdr_h=hdr_h)
+
+        raw_lines = snap.diff_lines
+        n_add = sum(1 for ln in raw_lines if ln.startswith("+") and not ln.startswith("+++"))
+        n_rem = sum(1 for ln in raw_lines if ln.startswith("-") and not ln.startswith("---"))
+        stats_txt = f"+{n_add}  −{n_rem}"
+        self._text(cx + 12.0, cy + 8.0, stats_txt, self._f_xs if compact else self._f_sm, (*C_GREEN, 0.95))
+        hint_txt = "Scroll: wheel / ↑↓ / PgUp/PgDn" + (
+            "  ·  [d / Esc] return to stems" if self.has_audible_diff_stems(snap) else ""
+        )
+        self._text(
+            cx + cw - 12.0,
+            cy + 9.0,
+            hint_txt,
+            self._f_xs,
+            (*C_MUTED, 0.88),
+            align="right",
+            max_w=max(40.0, cw - 110.0),
+        )
+
+        vp_x, vp_y = cx + 2.0, cy + hdr_h + 2.0
+        vp_w, vp_h = max(20.0, cw - 4.0), max(20.0, ch - hdr_h - 4.0)
+        self.diff_view_rect = (vp_x, vp_y, vp_w, vp_h)
+
+        if not raw_lines:
+            self._text(
+                cx + cw * 0.5,
+                vp_y + vp_h * 0.45,
+                "No unified diff lines recorded for this suggestion.",
+                self._f_sm,
+                (*C_MUTED, 0.88),
+                align="center",
+                max_w=cw - 32.0,
+            )
+            self._diff_max_scroll_px = 0.0
+            return
+
+        line_h = 17.0 if compact else 19.0
+        font_row = self._f_xs if compact else self._f_sm
+        gutter_w = 72.0 if compact else 86.0
+
+        # Precompute (old_ln_str, new_ln_str, kind, display_text)
+        parsed_rows: List[Tuple[str, str, str, str]] = []
+        old_ln = 0
+        new_ln = 0
+        for raw in raw_lines:
+            clean = _sanitize_code_line(raw)
+            if clean.startswith("---") or clean.startswith("+++"):
+                parsed_rows.append(("", "", "file", clean))
+                continue
+            m_hunk = _HUNK_HEADER_RE.match(clean)
+            if m_hunk:
+                old_ln = int(m_hunk.group(1))
+                new_ln = int(m_hunk.group(2))
+                parsed_rows.append(("···", "···", "hunk", clean))
+                continue
+            if clean.startswith("+"):
+                parsed_rows.append(("", str(new_ln), "add", clean))
+                new_ln += 1
+            elif clean.startswith("-"):
+                parsed_rows.append((str(old_ln), "", "del", clean))
+                old_ln += 1
+            else:
+                o_s = str(old_ln) if old_ln > 0 else ""
+                n_s = str(new_ln) if new_ln > 0 else ""
+                parsed_rows.append((o_s, n_s, "ctx", clean))
+                if old_ln > 0:
+                    old_ln += 1
+                if new_ln > 0:
+                    new_ln += 1
+
+        total_h = len(parsed_rows) * line_h + 16.0
+        self._diff_max_scroll_px = max(0.0, total_h - vp_h)
+        self._diff_scroll_px = max(0.0, min(self._diff_max_scroll_px, self._diff_scroll_px))
+
+        c.cairo_save(ctx)
+        c.cairo_rectangle(ctx, vp_x, vp_y, vp_w, vp_h)
+        c.cairo_clip(ctx)
+
+        start_idx = max(0, int(math.floor((self._diff_scroll_px - 8.0) / line_h)))
+        end_idx = min(len(parsed_rows), int(math.ceil((self._diff_scroll_px + vp_h + 8.0) / line_h)) + 1)
+
+        for idx in range(start_idx, end_idx):
+            o_str, n_str, kind, txt = parsed_rows[idx]
+            ry = vp_y + 8.0 + idx * line_h - self._diff_scroll_px
+            if kind == "add":
+                c.cairo_set_source_rgba(ctx, 0.15, 0.65, 0.36, 0.20)
+                c.cairo_rectangle(ctx, vp_x, ry, vp_w, line_h)
+                c.cairo_fill(ctx)
+                c.cairo_set_source_rgba(ctx, *C_GREEN, 0.92)
+                c.cairo_rectangle(ctx, vp_x + 1.0, ry + 0.5, 3.0, line_h - 1.0)
+                c.cairo_fill(ctx)
+                fg = (0.62, 0.94, 0.70, 0.98)
+                ln_col = (*C_GREEN, 0.90)
+            elif kind == "del":
+                c.cairo_set_source_rgba(ctx, 0.72, 0.22, 0.26, 0.20)
+                c.cairo_rectangle(ctx, vp_x, ry, vp_w, line_h)
+                c.cairo_fill(ctx)
+                c.cairo_set_source_rgba(ctx, *C_CORAL, 0.92)
+                c.cairo_rectangle(ctx, vp_x + 1.0, ry + 0.5, 3.0, line_h - 1.0)
+                c.cairo_fill(ctx)
+                fg = (0.96, 0.62, 0.65, 0.98)
+                ln_col = (*C_CORAL, 0.90)
+            elif kind == "hunk":
+                c.cairo_set_source_rgba(ctx, 0.10, 0.18, 0.25, 0.75)
+                c.cairo_rectangle(ctx, vp_x, ry, vp_w, line_h)
+                c.cairo_fill(ctx)
+                fg = (*C_TEAL, 0.96)
+                ln_col = (*C_TEAL, 0.75)
+            elif kind == "file":
+                fg = (*C_GOLD, 0.92)
+                ln_col = (*C_DIM, 0.75)
+            else:
+                fg = (*C_IVORY, 0.86)
+                ln_col = (*C_DIM, 0.80)
+
+            if o_str:
+                self._text(vp_x + gutter_w * 0.46, ry + 2.0, o_str, self._f_xs, ln_col, align="right")
+            if n_str:
+                self._text(vp_x + gutter_w - 6.0, ry + 2.0, n_str, self._f_xs, ln_col, align="right")
+
+            self._text(
+                vp_x + gutter_w + 4.0,
+                ry + 1.0,
+                txt,
+                font_row,
+                fg,
+                max_w=max(20.0, vp_w - gutter_w - 14.0),
+            )
+
+        # Subtle scrollbar indicator when diff exceeds viewport
+        if self._diff_max_scroll_px > 1.0:
+            thumb_h = max(22.0, vp_h * (vp_h / max(vp_h, total_h)))
+            scroll_frac = self._diff_scroll_px / self._diff_max_scroll_px
+            thumb_y = vp_y + 4.0 + scroll_frac * max(0.0, vp_h - 8.0 - thumb_h)
+            self._rounded_rect(vp_x + vp_w - 6.0, thumb_y, 4.0, thumb_h, 2.0)
+            c.cairo_set_source_rgba(ctx, *C_MUTED, 0.55)
+            c.cairo_fill(ctx)
+
+        c.cairo_restore(ctx)
+
+    def _draw_footer_bar(
+        self,
+        snap: SuggestSnapshot,
+        fx: float,
+        fy: float,
+        fw: float,
+        fh: float,
+        margin: float,
+    ) -> None:
+        c = self.cp.cairo
+        ctx = self._ctx
+
+        c.cairo_set_source_rgb(ctx, *C_HEADER)
+        c.cairo_rectangle(ctx, fx, fy, fw, fh)
+        c.cairo_fill(ctx)
+        c.cairo_set_source_rgb(ctx, *C_BORDER)
+        c.cairo_set_line_width(ctx, 1.0)
+        c.cairo_move_to(ctx, fx, fy + 0.5)
+        c.cairo_line_to(ctx, fx + fw, fy + 0.5)
+        c.cairo_stroke(ctx)
+
+        now_mono = time.monotonic()
+        toast_active = now_mono < self.toast_until and bool(self.toast_text)
+        avail_leg_w = fw - 2.0 * margin
+
+        if toast_active:
+            ttw, _ = self._text_size(self.toast_text, self._f_xs)
+            tw_pill = ttw + 18.0
+            tx = fx + fw - margin - tw_pill
+            ty = fy + (fh - 19.0) * 0.5
+            self._rounded_rect(tx, ty, tw_pill, 19.0, 4.0)
+            c.cairo_set_source_rgba(ctx, 0.11, 0.20, 0.17, 0.96)
+            c.cairo_fill_preserve(ctx)
+            c.cairo_set_source_rgba(ctx, *C_GREEN, 0.90)
+            c.cairo_set_line_width(ctx, 1.0)
+            c.cairo_stroke(ctx)
+            self._text(tx + tw_pill * 0.5, ty + 2.5, self.toast_text, self._f_xs, (*C_GREEN, 0.98), align="center")
+            avail_leg_w = max(60.0, tx - (fx + margin) - 12.0)
+
+        legend = (
+            "j/k browse  ·  Enter play (-3s)  ·  Tab flip A/B  ·  a/b sug/orig  ·  c at mark  ·  "
+            "Space play/pause  ·  ←/→ ±5s  ·  y accept  ·  x reject  ·  u pending  ·  d diff  ·  q quit"
+        )
+        self._text(
+            fx + margin,
+            fy + (fh - 13.0) * 0.5,
+            legend,
+            self._f_xs,
+            (*C_MUTED, 0.92),
+            max_w=avail_leg_w,
+        )
+
+
+def _dispatch_suggest_keydown(
+    ksym: int,
+    kmod: int,
+    repeat: int,
+    controller: SuggestController,
+    ui_renderer: SuggestCairoRenderer,
+    queued_seconds: float = 0.0,
+    sync_audio: Optional[Any] = None,
+    arm_fade: Optional[Any] = None,
+    copy_ref: Optional[Any] = None,
+    toggle_fullscreen: Optional[Any] = None,
+) -> bool:
+    """Dispatches a single `SDL_KEYDOWN` event for `monochord suggest`. Returns `False` on quit."""
+    shift = bool(kmod & KMOD_SHIFT)
+    ctrl_mod = bool(kmod & KMOD_CTRL)
+
+    def _do_sync(hard_jump: bool = False) -> None:
+        if hard_jump and callable(arm_fade):
+            arm_fade()
+        if callable(sync_audio):
+            sync_audio()
+
+    if ksym == SDLK_q and not repeat:
+        return False
+    if ksym == SDLK_ESCAPE and not repeat:
+        if ui_renderer.diff_mode:
+            ui_renderer.diff_mode = False
+            return True
+        return False
+
+    if ksym == SDLK_SPACE and not repeat:
+        was_playing = controller.playing
+        now_p = controller.toggle_play_pause(queued_seconds=queued_seconds)
+        _do_sync(hard_jump=(now_p and not was_playing))
+        if now_p:
+            ui_renderer.reset_wheel_offsets()
+    elif ksym == SDLK_j:
+        controller.select_delta(1, queued_seconds=queued_seconds)
+        _do_sync(hard_jump=False)
+    elif ksym == SDLK_k:
+        controller.select_delta(-1, queued_seconds=queued_seconds)
+        _do_sync(hard_jump=False)
+    elif ksym == SDLK_DOWN:
+        if ui_renderer.diff_mode:
+            ui_renderer.scroll_diff(28.0)
+        else:
+            controller.select_delta(1, queued_seconds=queued_seconds)
+            _do_sync(hard_jump=False)
+    elif ksym == SDLK_UP:
+        if ui_renderer.diff_mode:
+            ui_renderer.scroll_diff(-28.0)
+        else:
+            controller.select_delta(-1, queued_seconds=queued_seconds)
+            _do_sync(hard_jump=False)
+    elif ksym == SDLK_PAGEDOWN:
+        snap_cur = ui_renderer._last_snap or controller.snapshot(queued_seconds=queued_seconds)
+        if ui_renderer.is_effective_diff_mode(snap_cur):
+            ui_renderer.scroll_diff(180.0)
+        else:
+            ui_renderer.scroll_rationale(120.0)
+    elif ksym == SDLK_PAGEUP:
+        snap_cur = ui_renderer._last_snap or controller.snapshot(queued_seconds=queued_seconds)
+        if ui_renderer.is_effective_diff_mode(snap_cur):
+            ui_renderer.scroll_diff(-180.0)
+        else:
+            ui_renderer.scroll_rationale(-120.0)
+    elif ksym in (SDLK_RETURN, SDLK_KP_ENTER) and not repeat:
+        if controller.selected_suggestion is None:
+            ui_renderer.set_toast("No suggestions loaded")
+        else:
+            controller.audition_selected(preroll_seconds=controller.DEFAULT_PREROLL_SECONDS)
+            ui_renderer.reset_wheel_offsets()
+            _do_sync(hard_jump=True)
+            sel = controller.selected_suggestion
+            if sel is not None:
+                ui_renderer.set_toast(f"▶ Audition {sel.id} (-3s pre-roll)")
+    elif ksym == SDLK_TAB and not repeat:
+        new_mode = controller.flip_source(queued_seconds=queued_seconds)
+        _do_sync(hard_jump=False)
+        ui_renderer.set_toast(f"Source → {new_mode.upper()}")
+    elif ksym == SDLK_a and not repeat:
+        controller.set_source_mode("suggestion", queued_seconds=queued_seconds)
+        _do_sync(hard_jump=False)
+        ui_renderer.set_toast("Source → SUGGESTION")
+    elif ksym == SDLK_b and not repeat:
+        controller.set_source_mode("original", queued_seconds=queued_seconds)
+        _do_sync(hard_jump=False)
+        ui_renderer.set_toast("Source → ORIGINAL")
+    elif ksym == SDLK_c and not repeat:
+        if ctrl_mod or shift:
+            if callable(copy_ref):
+                copy_ref()
+        elif controller.selected_suggestion is None:
+            ui_renderer.set_toast("No suggestions loaded")
+        else:
+            controller.jump_to_change()
+            ui_renderer.reset_wheel_offsets()
+            _do_sync(hard_jump=True)
+            sel = controller.selected_suggestion
+            if sel is not None:
+                ui_renderer.set_toast(f"▶ At change ({format_mmss(sel.start_s)})")
+    elif ksym == SDLK_LEFT:
+        controller.seek_delta(-(15.0 if shift else 5.0), queued_seconds=queued_seconds)
+        ui_renderer.reset_wheel_offsets()
+        _do_sync(hard_jump=True)
+    elif ksym == SDLK_RIGHT:
+        controller.seek_delta(15.0 if shift else 5.0, queued_seconds=queued_seconds)
+        ui_renderer.reset_wheel_offsets()
+        _do_sync(hard_jump=True)
+    elif ksym == SDLK_HOME:
+        controller.seek(0.0)
+        ui_renderer.reset_wheel_offsets()
+        _do_sync(hard_jump=True)
+    elif ksym == SDLK_END:
+        controller.seek(controller.total_seconds)
+        ui_renderer.reset_wheel_offsets()
+        _do_sync(hard_jump=True)
+    elif ksym in (SDLK_y, SDLK_x, SDLK_u) and not repeat:
+        if controller.selected_suggestion is None:
+            ui_renderer.set_toast("No suggestion selected")
+        else:
+            st_target = (
+                "accepted"
+                if ksym == SDLK_y
+                else ("rejected" if ksym == SDLK_x else "pending")
+            )
+            updated = controller.set_decision(st_target)
+            _col, sym = _decision_palette(updated.status)
+            ui_renderer.set_toast(f"{sym} {updated.id}: {updated.status}")
+    elif ksym == SDLK_d and not repeat:
+        snap_cur = ui_renderer._last_snap or controller.snapshot(queued_seconds=queued_seconds)
+        if snap_cur.selected is not None and ui_renderer.has_audible_diff_stems(snap_cur):
+            now_diff = ui_renderer.toggle_diff_mode()
+            ui_renderer.set_toast("Unified diff view" if now_diff else "Diffed stems view")
+        else:
+            ui_renderer.diff_mode = False
+    elif ksym == SDLK_LEFTBRACKET and not repeat:
+        ui_renderer.cycle_diff_stem_page(-1)
+    elif ksym == SDLK_RIGHTBRACKET and not repeat:
+        ui_renderer.cycle_diff_stem_page(1)
+    elif ksym == SDLK_r and not repeat:
+        n_loaded = controller.reload_suggestions()
+        ui_renderer.clear_surface_cache()
+        ui_renderer.reset_scroll_offsets()
+        _do_sync(hard_jump=True)
+        ui_renderer.set_toast(f"↻ Reloaded ({n_loaded} suggestion{'s' if n_loaded != 1 else ''})")
+    elif ksym in (SDLK_F11, SDLK_f) and not repeat:
+        if callable(toggle_fullscreen):
+            toggle_fullscreen()
+    return True
+
+
+def run_suggest_gui(
+    target: Any = ".",
+    baseline_wav: Optional[str] = None,
+    start_seconds: float = 0.0,
+    fullscreen: bool = True,
+    max_frames: Optional[int] = None,
+    auto_play: bool = False,
+) -> int:
+    """Runs the decluttered `SDL2` + `Cairo` suggestion review window (`monochord suggest`)."""
+    init_start_sec = validate_nonneg_seconds(start_seconds, "--start")
+    suggest_target = (
+        target if isinstance(target, SuggestTarget) else resolve_suggest_target(str(target))
+    )
+    resolved_wav = (
+        os.path.abspath(baseline_wav)
+        if baseline_wav is not None
+        else resolve_baseline_wav(suggest_target, render_baseline=False)
+    )
+
+    cp_check = _get_cp()
+    assert cp_check is not None
+    sdl_wrap = _get_sdl()
+    sdl = sdl_wrap.sdl
+
+    if os.environ.get("WAYLAND_DISPLAY") and "SDL_VIDEODRIVER" not in os.environ:
+        sdl.SDL_SetHint(b"SDL_VIDEODRIVER", b"wayland,x11")
+
+    if sdl.SDL_Init(SDL_INIT_VIDEO) != 0:
+        err_msg = (sdl.SDL_GetError() or b"unknown SDL_Init error").decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"could not initialize graphical display ({err_msg}). "
+            "Run inside a desktop Wayland/X11 session."
+        )
+
+    window = None
+    renderer = None
+    texture = None
+    tex_size = (0, 0)
+    audio: Optional[SDLSuggestAudio] = None
+    ui_renderer: Optional[SuggestCairoRenderer] = None
+
+    try:
+        with SuggestController(
+            target=suggest_target,
+            baseline_wav=resolved_wav,
+            initial_seconds=init_start_sec,
+        ) as controller:
+            win_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
+            is_fullscreen = bool(fullscreen)
+            if is_fullscreen:
+                win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP
+
+            win_title = f"Monochord Suggest — {suggest_target.title}".encode("utf-8")
+            window = sdl.SDL_CreateWindow(
+                win_title,
+                SDL_WINDOWPOS_CENTERED,
+                SDL_WINDOWPOS_CENTERED,
+                1600,
+                940,
+                win_flags,
+            )
+            if not window:
+                err_msg = (sdl.SDL_GetError() or b"SDL_CreateWindow failed").decode("utf-8", errors="replace")
+                raise RuntimeError(f"failed to create suggestion review window: {err_msg}")
+            sdl.SDL_SetWindowMinimumSize(window, 640, 420)
+
+            renderer = sdl.SDL_CreateRenderer(
+                window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC
+            )
+            if not renderer:
+                renderer = sdl.SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE)
+            if not renderer:
+                err_msg = (sdl.SDL_GetError() or b"SDL_CreateRenderer failed").decode("utf-8", errors="replace")
+                raise RuntimeError(f"failed to create SDL2 renderer: {err_msg}")
+
+            lw = ctypes.c_int(1600)
+            lh = ctypes.c_int(940)
+            pw = ctypes.c_int(1600)
+            ph = ctypes.c_int(940)
+            sdl.SDL_GetWindowSize(window, ctypes.byref(lw), ctypes.byref(lh))
+            sdl.SDL_GetRendererOutputSize(renderer, ctypes.byref(pw), ctypes.byref(ph))
+
+            ui_renderer = SuggestCairoRenderer(
+                controller,
+                logical_w=max(640, lw.value),
+                logical_h=max(420, lh.value),
+                phys_w=max(640, pw.value),
+                phys_h=max(420, ph.value),
+            )
+            audio = SDLSuggestAudio(sdl_wrap, controller)
+
+            if auto_play:
+                controller.set_playing(True)
+                audio.arm_fade_in()
+                audio.sync()
+
+            ev_buf = ctypes.create_string_buffer(64)
+            running = True
+            frame_count = 0
+
+            def _copy_ref() -> None:
+                assert audio is not None
+                assert ui_renderer is not None
+                snap_now = controller.snapshot(queued_seconds=audio.queued_seconds())
+                _copy_to_clipboard(sdl_wrap, snap_now.agent_ref)
+                ui_renderer.set_toast("✓ Copied Ref!")
+
+            def _toggle_fullscreen() -> None:
+                nonlocal is_fullscreen
+                is_fullscreen = not is_fullscreen
+                sdl.SDL_SetWindowFullscreen(
+                    window, SDL_WINDOW_FULLSCREEN_DESKTOP if is_fullscreen else 0
+                )
+
+            def _win_to_logical(raw_x: int, raw_y: int) -> Tuple[float, float]:
+                assert ui_renderer is not None
+                sx_m = ui_renderer.logical_w / float(max(1, lw.value))
+                sy_m = ui_renderer.logical_h / float(max(1, lh.value))
+                return raw_x * sx_m, raw_y * sy_m
+
+            cur_mx_i = ctypes.c_int(0)
+            cur_my_i = ctypes.c_int(0)
+
+            while running:
+                while sdl.SDL_PollEvent(ev_buf) != 0:
+                    ev_type = struct.unpack_from("<I", ev_buf, 0)[0]
+                    if ev_type == SDL_QUIT:
+                        running = False
+                        break
+
+                    if ev_type == SDL_WINDOWEVENT:
+                        w_ev = struct.unpack_from("<B", ev_buf, 12)[0]
+                        if w_ev in (
+                            SDL_WINDOWEVENT_RESIZED,
+                            SDL_WINDOWEVENT_SIZE_CHANGED,
+                            SDL_WINDOWEVENT_EXPOSED,
+                        ):
+                            sdl.SDL_GetWindowSize(window, ctypes.byref(lw), ctypes.byref(lh))
+                            sdl.SDL_GetRendererOutputSize(renderer, ctypes.byref(pw), ctypes.byref(ph))
+                            ui_renderer.resize(lw.value, lh.value, pw.value, ph.value)
+
+                    elif ev_type == SDL_KEYDOWN:
+                        ksym, kmod = struct.unpack_from("<iH", ev_buf, 20)
+                        repeat = struct.unpack_from("<B", ev_buf, 13)[0]
+                        if not _dispatch_suggest_keydown(
+                            ksym=ksym,
+                            kmod=kmod,
+                            repeat=repeat,
+                            controller=controller,
+                            ui_renderer=ui_renderer,
+                            queued_seconds=audio.queued_seconds(),
+                            sync_audio=audio.sync,
+                            arm_fade=audio.arm_fade_in,
+                            copy_ref=_copy_ref,
+                            toggle_fullscreen=_toggle_fullscreen,
+                        ):
+                            running = False
+                            break
+
+                    elif ev_type == SDL_MOUSEBUTTONDOWN:
+                        btn = struct.unpack_from("<B", ev_buf, 16)[0]
+                        clicks = struct.unpack_from("<B", ev_buf, 18)[0]
+                        raw_mx, raw_my = struct.unpack_from("<ii", ev_buf, 20)
+                        mx, my = _win_to_logical(raw_mx, raw_my)
+                        if btn == 1:
+                            q_sec = audio.queued_seconds()
+                            if ui_renderer.hit_test_play_btn(mx, my):
+                                was_p = controller.playing
+                                now_p = controller.toggle_play_pause(queued_seconds=q_sec)
+                                if now_p and not was_p:
+                                    audio.arm_fade_in()
+                                audio.sync()
+                            elif ui_renderer.hit_test_mode_pill(mx, my):
+                                new_m = controller.flip_source(queued_seconds=q_sec)
+                                audio.sync()
+                                ui_renderer.set_toast(f"Source → {new_m.upper()}")
+                            elif ui_renderer.hit_test_copy_btn(mx, my):
+                                _copy_ref()
+                            else:
+                                reg_pill = ui_renderer.hit_test_region_pill(mx, my)
+                                if reg_pill is not None:
+                                    controller.audition_suggestion(reg_pill["index"])
+                                    ui_renderer.reset_wheel_offsets()
+                                    audio.arm_fade_in()
+                                    audio.sync()
+                                    ui_renderer.set_toast(f"▶ Audition {reg_pill['id']} (-3s)")
+                                    continue
+
+                                scrub_t = ui_renderer.hit_test_scrubber(mx, my)
+                                if scrub_t is not None:
+                                    controller.begin_scrub(scrub_t, queued_seconds=q_sec)
+                                    ui_renderer.reset_wheel_offsets()
+                                    audio.sync()
+                                    sdl.SDL_CaptureMouse(1)
+                                    continue
+
+                                sug_row = ui_renderer.hit_test_suggestion_row(mx, my)
+                                if sug_row is not None:
+                                    if sug_row["play_hit"] or clicks >= 2:
+                                        controller.audition_suggestion(sug_row["index"])
+                                        ui_renderer.reset_wheel_offsets()
+                                        audio.arm_fade_in()
+                                        audio.sync()
+                                        ui_renderer.set_toast(f"▶ Audition {sug_row['id']} (-3s)")
+                                    else:
+                                        controller.select_suggestion(sug_row["index"], queued_seconds=q_sec)
+                                        audio.sync()
+                                    continue
+
+                                dec_hit = ui_renderer.hit_test_decision_btn(mx, my)
+                                if dec_hit is not None and controller.selected_suggestion is not None:
+                                    upd = controller.set_decision(dec_hit)
+                                    _dc, dsym = _decision_palette(upd.status)
+                                    ui_renderer.set_toast(f"{dsym} {upd.id}: {upd.status}")
+                                    continue
+
+                                if ui_renderer.hit_test_diff_toggle(mx, my):
+                                    snap_now = ui_renderer._last_snap or controller.snapshot(queued_seconds=q_sec)
+                                    if ui_renderer.has_audible_diff_stems(snap_now):
+                                        now_d = ui_renderer.toggle_diff_mode()
+                                        ui_renderer.set_toast("Unified diff view" if now_d else "Diffed stems view")
+                                    continue
+
+                                st_pill = ui_renderer.hit_test_diff_stem_pill(mx, my)
+                                if st_pill is not None:
+                                    ui_renderer.cycle_diff_stem_page(1)
+                                    continue
+
+                                stem_hit = ui_renderer.hit_test_stem_line(mx, my)
+                                if stem_hit is not None:
+                                    st_nm, st_ln = stem_hit
+                                    snap_now = controller.snapshot(queued_seconds=q_sec)
+                                    script_nm = (
+                                        os.path.basename(snap_now.trace.script_path)
+                                        if snap_now.trace.script_path
+                                        else snap_now.title
+                                    )
+                                    src_lbl = (
+                                        f"_suggestions/{snap_now.selected.id}/{script_nm}"
+                                        if (snap_now.suggestion_audible and snap_now.selected is not None)
+                                        else script_nm
+                                    )
+                                    targeted_ref = (
+                                        f"{src_lbl}:{st_ln} (stem '{st_nm}', "
+                                        f"Bar {snap_now.position.bar} "
+                                        f"Beat {format_beat_in_bar(snap_now.position)}, "
+                                        f"{format_mmss(snap_now.position_seconds)})"
+                                    )
+                                    _copy_to_clipboard(sdl_wrap, targeted_ref)
+                                    ui_renderer.set_toast(f"✓ Copied {st_nm}:L{st_ln}")
+
+                    elif ev_type == SDL_MOUSEMOTION:
+                        raw_mx, raw_my = struct.unpack_from("<ii", ev_buf, 20)
+                        mx, my = _win_to_logical(raw_mx, raw_my)
+                        ui_renderer.hover_xy = (mx, my)
+                        if controller.scrubbing:
+                            sx_r, _sy_r, sw_r, _sh_r = ui_renderer.scrubber_rect
+                            frac = max(0.0, min(1.0, (mx - sx_r) / max(1.0, sw_r)))
+                            controller.update_scrub(frac * controller.total_seconds)
+                            audio.sync()
+
+                    elif ev_type == SDL_MOUSEBUTTONUP:
+                        btn = struct.unpack_from("<B", ev_buf, 16)[0]
+                        if btn == 1 and controller.scrubbing:
+                            sdl.SDL_CaptureMouse(0)
+                            resumed = controller.end_scrub()
+                            if resumed:
+                                audio.arm_fade_in()
+                            audio.sync()
+
+                    elif ev_type == SDL_MOUSEWHEEL:
+                        _wx, wy, wdir = struct.unpack_from("<iiI", ev_buf, 16)
+                        sdl.SDL_GetMouseState(ctypes.byref(cur_mx_i), ctypes.byref(cur_my_i))
+                        wmx, wmy = _win_to_logical(cur_mx_i.value, cur_my_i.value)
+                        eff_wy = -wy if wdir == 1 else wy
+                        if eff_wy != 0:
+                            ui_renderer.handle_mouse_wheel(wmx, wmy, float(eff_wy))
+
+                if not running:
+                    break
+
+                audio.sync()
+                ui_renderer.render_frame(queued_seconds=audio.queued_seconds())
+
+                need_size = (ui_renderer.phys_w, ui_renderer.phys_h)
+                if texture is None or tex_size != need_size:
+                    if texture is not None:
+                        sdl.SDL_DestroyTexture(texture)
+                    texture = sdl.SDL_CreateTexture(
+                        renderer,
+                        SDL_PIXELFORMAT_ARGB8888,
+                        SDL_TEXTUREACCESS_STREAMING,
+                        need_size[0],
+                        need_size[1],
+                    )
+                    tex_size = need_size
+
+                if texture is not None:
+                    sdl.SDL_UpdateTexture(
+                        texture,
+                        None,
+                        ui_renderer.pixels.ctypes.data_as(ctypes.c_void_p),
+                        need_size[0] * 4,
+                    )
+                    sdl.SDL_RenderClear(renderer)
+                    sdl.SDL_RenderCopy(renderer, texture, None, None)
+                    sdl.SDL_RenderPresent(renderer)
+
+                frame_count += 1
+                if max_frames is not None and frame_count >= max_frames:
+                    break
+
+                sdl.SDL_Delay(14)
+
+    finally:
+        if audio is not None:
+            audio.close()
+        if ui_renderer is not None:
+            ui_renderer.close()
+        if texture is not None:
+            sdl.SDL_DestroyTexture(texture)
+        if renderer is not None:
+            sdl.SDL_DestroyRenderer(renderer)
+        if window is not None:
+            sdl.SDL_DestroyWindow(window)
+        sdl.SDL_Quit()
+
+    return 0
+
+
+run_suggest_gui_app = run_suggest_gui

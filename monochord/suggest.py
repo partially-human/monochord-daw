@@ -2487,7 +2487,12 @@ class SuggestController:
                 sel is not None and self._cursor_frame >= sel.item.start_frame
             )
             self._flush_epoch += 1
-            return len(self._loaded)
+            loaded_count = len(self._loaded)
+        with self._trace_lock:
+            self._sug_traces.clear()
+            self._orig_trace = None
+            self._orig_trace_sha = ""
+        return loaded_count
 
     # ------------------------------------------------------------------
     # Properties & Internal Helpers
