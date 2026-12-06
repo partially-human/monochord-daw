@@ -538,7 +538,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     render_cmd.add_argument("--json", action="store_true", help="machine-readable output")
 
     guide_cmd = sub.add_parser("guide", help="display core agent guide or topic deep-dives")
-    guide_cmd.add_argument("topic", nargs="?", default=None, help="topic name (sounds, expressive, groove, theory, sounddesign, midi, suite)")
+    guide_cmd.add_argument("topic", nargs="?", default=None, help="topic name (sounds, expressive, groove, theory, sounddesign, midi, suite, suggest)")
 
     stitch_cmd = sub.add_parser(
         "stitch",

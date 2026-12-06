@@ -370,6 +370,28 @@ class TestAuditionAndDemoCLI(unittest.TestCase):
         self.assertEqual(rc_par, 1)
         self.assertIn("bogus_param", err_par)
 
+    def test_guide_suggest_cli_and_help(self):
+        rc_list, out_list, err_list = self.run_cli("guide")
+        self.assertEqual(rc_list, 0, err_list)
+        self.assertIn("suggest", out_list)
+
+        rc_help, out_help, _ = self.run_cli("guide", "--help")
+        self.assertEqual(rc_help, 0)
+        self.assertIn(
+            "sounds, expressive, groove, theory, sounddesign, midi, suite, suggest",
+            " ".join(out_help.split()),
+        )
+
+        rc_sug, out_sug, err_sug = self.run_cli("guide", "suggest")
+        self.assertEqual(rc_sug, 0, err_sug)
+        self.assertIn("_suggestions/<id>/suggestion.json", out_sug)
+        self.assertIn("monochord suggest status --json", out_sug)
+
+        rc_bad, _, err_bad = self.run_cli("guide", "nonexistent_topic")
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("Unknown topic 'nonexistent_topic'", err_bad)
+        self.assertIn("suggest", err_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

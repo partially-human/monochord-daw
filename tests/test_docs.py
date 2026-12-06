@@ -1472,6 +1472,113 @@ class TestDocs(unittest.TestCase):
         self.assertIn("rate", bs_param.get("note", "").lower())
         self.assertIn("pitch", bs_param.get("note", "").lower())
 
+    def test_priority_1_4_agent_guide_suggest_trigger_and_guide_suggest(self):
+        """Priority 1.4: minimal `agent_guide.md` trigger (< 8100 B, <= 8192 B) and `monochord guide suggest` playbook."""
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+        import json
+
+        from monochord.cli import main as cli_main
+        from monochord.guide import TOPICS, get_topic_content
+        from monochord.suggest import (
+            AGENT_FIELDS,
+            AGENT_OPTIONAL_STR_FIELDS,
+            AGENT_REQUIRED_STR_FIELDS,
+            validate_suggestion_metadata,
+        )
+
+        # 1. Core `agent_guide.md` stays lean and carries the unambiguous `monochord guide suggest` trigger
+        guide_bytes = len(self.guide_text.encode("utf-8"))
+        self.assertLess(guide_bytes, 8100, f"agent_guide.md is {guide_bytes} bytes, expected < 8100")
+        self.assertLessEqual(guide_bytes, 8192)
+        self.assertIn(
+            "sounds, expressive, groove, theory, sounddesign, midi, suite, suggest",
+            self.guide_text,
+        )
+        for token in (
+            "make a suggestion",
+            "monochord-suggest",
+            "<= 20 s",
+            "implement the approved suggestions",
+            "monochord guide suggest",
+        ):
+            self.assertIn(token, self.guide_text, f"agent_guide.md missing {token!r}")
+
+        # 2. `monochord guide suggest` resolves cleanly via `guide.py` and CLI, and `api --full` lists `monochord suggest`
+        self.assertIn("suggest", TOPICS)
+        self.assertTrue(any(k.startswith("monochord suggest") for k in self.spec["cli"]))
+        suggest_md = get_topic_content("suggest")
+        self.assertLess(
+            len(suggest_md.encode("utf-8")),
+            4096,
+            "monochord/guides/suggest.md should stay concise (< 4 KB)",
+        )
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = cli_main(["guide", "suggest"])
+        self.assertEqual(rc, 0, err_buf.getvalue())
+        self.assertEqual(out_buf.getvalue().strip(), suggest_md.strip())
+
+        # 3. `guides/suggest.md` documents exact paths, bounds, timing_matches, and CLI workflow
+        for required_doc_token in (
+            "_suggestions/<id>/suggestion.json",
+            "_suggestions/<id>/song.py",
+            "_suggestions/decisions.json",
+            "10–20 s",
+            "10.0",
+            "20.0",
+            "timing_matches",
+            "monochord suggest render",
+            "monochord suggest status --json",
+            "monochord suggest clear",
+        ):
+            self.assertIn(
+                required_doc_token,
+                suggest_md,
+                f"guides/suggest.md missing {required_doc_token!r}",
+            )
+
+        # 4. Documented Required / Optional keys and JSON example match `monochord.suggest` schema
+        expected_optional = set(AGENT_OPTIONAL_STR_FIELDS)
+        expected_required = set(AGENT_FIELDS) - expected_optional
+        self.assertTrue(set(AGENT_REQUIRED_STR_FIELDS).issubset(expected_required))
+        self.assertEqual(
+            expected_required,
+            {"id", "title", "summary", "rationale", "start_s", "duration_s"},
+        )
+
+        req_line = re.search(r"-\s*\*\*Required\*\*:\s*(.+)", suggest_md)
+        opt_line = re.search(r"-\s*\*\*Optional\*\*:\s*(.+)", suggest_md)
+        self.assertIsNotNone(req_line, "Missing '- **Required**:' line in guides/suggest.md")
+        self.assertIsNotNone(opt_line, "Missing '- **Optional**:' line in guides/suggest.md")
+
+        # Strip parenthetical notes before extracting backticked field names
+        strip_parens = lambda s: re.sub(r"\([^)]*\)", "", s)
+        doc_required = set(re.findall(r"`([a-z_]+)`", strip_parens(req_line.group(1))))
+        doc_optional = set(re.findall(r"`([a-z_]+)`", strip_parens(opt_line.group(1))))
+        self.assertEqual(doc_required, expected_required)
+        self.assertEqual(doc_optional, expected_optional)
+        self.assertEqual(doc_required | doc_optional, AGENT_FIELDS)
+
+        json_blocks = re.findall(r"```json\n(.*?)```", suggest_md, re.DOTALL)
+        self.assertGreaterEqual(len(json_blocks), 1, "Expected suggestion.json example in guides/suggest.md")
+        example_meta = json.loads(json_blocks[0])
+        self.assertEqual(set(example_meta.keys()), AGENT_FIELDS)
+        cleaned = validate_suggestion_metadata(example_meta, folder_id=example_meta["id"])
+        self.assertEqual(cleaned["id"], example_meta["id"])
+        self.assertGreaterEqual(cleaned["duration_s"], 10.0)
+        self.assertLessEqual(cleaned["duration_s"], 20.0)
+
+        # 5. Any python blocks in `guides/suggest.md` must pass `check --audio` with zero warnings
+        py_blocks = re.findall(r"```python\n(.*?)```", suggest_md, re.DOTALL)
+        for idx, block in enumerate(py_blocks, start=1):
+            with self.subTest(suggest_block=idx):
+                rep = self._check_code_audio(block)
+                self.assertTrue(rep.get("ok"), rep.get("errors"))
+                self.assertEqual(rep.get("warnings"), [], rep.get("warnings"))
+
 
 if __name__ == "__main__":
     unittest.main()

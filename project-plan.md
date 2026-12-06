@@ -4,7 +4,7 @@ Work in strict order: **`QUICKFIXES.md` first**, then **Priorities** top down. C
 
 ## Priorities
 
-### Priority 1: Interactive suggestion review (`monochord suggest`)
+### Priority 1 [Done]: Interactive suggestion review (`monochord suggest`)
 
 Let the composing agent propose local `10–20 s` musical changes to an individual `song.py` without touching the live script or master `render/song.wav`, let the human listen to the full song and switch on the fly between original and suggestion in a decluttered `SDL2`/`Cairo` player, mark each suggestion accepted or rejected, and later tell the agent to *"implement the approved suggestions"*. Zero new DSL exports in `from monochord import *`.
 
@@ -49,7 +49,7 @@ Let the composing agent propose local `10–20 s` musical changes to an individu
     3. **Diffed-Stems Live Scroller + `[d]` Full Diff Toggle:** Main code area shows live-scrolling syntax-highlighted stem panels **exclusively** for `diff_stems` (tracking the suggestion's `MovementTrace` when `SUGGESTION` is audible and the baseline `MovementTrace` when `ORIGINAL` is audible), tinting added/modified lines in green/amber with gutter markers and marking deletion sites cleanly; if an edit only touches top-level helpers/constants with 0 stem events, fall back automatically to the unified diff pane. Pressing `d` toggles a scrollable syntax-colored unified diff (`song.diff`) across the code area.
   - **Tests (`tests/test_suggest_gui.py` / headless `Cairo` frame tests):** Render frames into offscreen `ARGB32` numpy buffers (matching existing `player_gui` headless tests) asserting zero spectrogram queries, only `diff_stems` columns rendered, region pill hit-testing, `ORIGINAL`/`SUGGESTION` indicator states, and `[d]` unified diff rendering.
 
-- **1.4: Minimal `agent_guide.md` trigger & `monochord guide suggest` (`monochord/agent_guide.md`, `monochord/guides/suggest.md`, `monochord/cli.py`)**
+- **1.4 [Done]: Minimal `agent_guide.md` trigger & `monochord guide suggest` (`monochord/agent_guide.md`, `monochord/guides/suggest.md`, `monochord/cli.py`)**
   - **Keep `agent_guide.md` lean (`<= 8 KB`):** Add `suggest` to the `monochord guide <topic>` list in `cli.py` and `agent_guide.md`, plus one concise workflow line (~100 B, trimming minor prose if needed so `agent_guide.md` stays comfortably `< 8100` bytes): when the user says *"make a suggestion..."* or *"monochord-suggest"* for a passage (`<= 20 s`), or *"implement the approved suggestions"*, run `monochord guide suggest`.
   - **Write `monochord/guides/suggest.md`:** Concise end-to-end agent playbook covering:
     1. When to use `monochord suggest` (single `song.py` or movement script, `10–20 s` audible window, never editing `song.py` or `render/song.wav` during proposal generation).

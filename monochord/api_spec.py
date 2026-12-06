@@ -1101,7 +1101,9 @@ def build_api_spec(
             "monochord render SCRIPT [-o OUT.wav] [--format pcm16|pcm24|float32] [--mono] [--stems DIR] [--clean] [--from-beat N] [--to-beat N] [--section S] [--seed N] [--json] [--progress]":
                 "deterministic offline render (default pcm16 with TPDF dither; pcm24 or float32); reports peak/RMS/LUFS, sections and stems",
             "monochord doctor [DIR] [--json]": "inspect system environment, audio playback backends, and NumPy acceleration",
-            "monochord guide [TOPIC]": "display agent guide or topic deep dive (sounds, expressive, groove, theory, sounddesign, midi, suite)",
+            "monochord guide [TOPIC]": "display agent guide or topic deep dive (sounds, expressive, groove, theory, sounddesign, midi, suite, suggest)",
+            "monochord suggest [TARGET | render [TARGET] [ID|--all] [--render-baseline] [--json] | status [TARGET] [--json] | clear [TARGET] [--json]]":
+                "interactive A/B suggestion review player, or validate/fast-render excerpts, inspect decisions, and clear _suggestions/",
             "monochord stitch WAV [WAV ...] [-o OUT.wav] [--overlap SPEC] [--gap SPEC] [--json]":
                 "stitch movement WAVs with attacca tail overlap or inter-track silence gaps and report per-movement LUFS and spread",
             "monochord run SCRIPT [--json] [--play|--no-play]": "run a script (run_track blocks render to their WAV path)",

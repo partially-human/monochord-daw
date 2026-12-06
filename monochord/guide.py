@@ -16,6 +16,7 @@ TOPICS: Dict[str, str] = {
     "sounddesign": "Routing (bus, sidechain), automation, procedural generators, and EQ",
     "midi": "MIDI file ingestion, playback, layering, and sequence inspection",
     "suite": "Multi-movement suites: shared palette.py, exact movement length/tails, and monochord stitch",
+    "suggest": "Interactive A/B suggestion proposals (_suggestions/), review player, and implementing approved changes",
 }
 
 _TOPIC_ALIASES: Dict[str, str] = {

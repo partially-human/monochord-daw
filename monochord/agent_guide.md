@@ -5,15 +5,16 @@ Write `song.py` in small diffs: **the script is the source of truth**; same scri
 ## Workflow
 
 ```
-monochord inspect --json # project files (MIDI, audio, samples)
-monochord check song.py --json # dry run (<1 s): errors, threads, sections
-monochord check song.py --audio --json # + peaks, pre-limiter, thread levels
+monochord inspect --json # project MIDI, audio, samples
+monochord check song.py --json # <1 s: errors, threads, sections
+monochord check song.py --audio --json # + peaks, thread levels
 monochord render song.py -o render/song.wav --stems render/stems --json # WAV, stems, LUFS
 monochord api --name <symbol> # params, units, example
-monochord guide <topic> # sounds, expressive, groove, theory, sounddesign, midi, suite
+monochord guide <topic> # sounds, expressive, groove, theory, sounddesign, midi, suite, suggest
 ```
 
 Run `check` on edits, `check --audio` to mix, `render` when ready.
+When asked to *"make a suggestion..."* / `monochord-suggest` (`<= 20 s` passage) or *"implement the approved suggestions"*, run `monochord guide suggest` (do not edit `song.py` during proposals).
 
 ## Template
 
@@ -47,11 +48,9 @@ with run_track("render/song.wav", play_after=False, midi="render/song.mid"):
                 sleep(0.5)
 ```
 
-Keep `play_after=False` (`True` blocks). `midi=` writes MIDI (`monochord guide midi`); `length=bars(N), tail="keep"|"fade"|"cut"` sets length (`monochord guide suite`).
+Keep `play_after=False` (`True` blocks). `midi=`: `monochord guide midi`; `length=bars(N), tail="keep"|"fade"|"cut"`: `monochord guide suite`.
 
 ## Reusable sections
-
-Parameterize phrases:
 
 ```python
 def pattern(n=4, root="C2", hat=False):
@@ -86,29 +85,29 @@ for name, root, hat in [("intro", "C2", False), ("verse", "E2", True), ("outro",
 
 | Parameter | Default | Description |
 |---|---|---|
-| `note` | *(required)* | MIDI, name, chord, or `[(beat, note), ...]` glide. Fractional = microtones. |
-| `amp` | `0.8` | Linear amp or `[(beat, amp), ...]`; scaled by `dynamics()`. |
-| `pan` | `0.0` | -1 (L) to +1 (R), or `[(beat, pan), ...]`. |
+| `note` | *(required)* | MIDI, name, chord, `[(beat, note), ...]`; fractional = microtones. |
+| `amp` | `0.8` | Linear or `[(beat, amp), ...]`; scaled by `dynamics()`. |
+| `pan` | `0.0` | -1..+1 (L..R) or `[(beat, pan), ...]`. |
 | `attack` | `0.0` | Beats to peak. |
 | `decay` | `0.0` | Beats to `sustain_level`. |
 | `sustain` | `0.0` | Beats at `sustain_level`. |
 | `release` | `1.0` | Beats to 0. |
 | `sustain_level` | `1.0` | Sustain level (0–1). |
 | `cutoff` | `None` | Low-pass: `< 135` MIDI (`cutoff=110` ≈ 4.7 kHz, not 110 Hz; `fx` `20–135` warns), `≥ 135` Hz, `"110hz"`, note, or `[(beat, c), ...]`. |
-| `cutoff_peak` | `None` | Filter env start (decays to `cutoff`). |
-| `cutoff_decay` | `0.5` | Filter env decay beats. |
+| `cutoff_peak` | `None` | Filter env start (-> `cutoff`). |
+| `cutoff_decay` | `0.5` | Filter decay beats. |
 | `res` | `0.0` | Resonance (0–1). |
-| `send` | `None` | Send (0–1) into `bus(...)`. |
+| `send` | `None` | `bus(...)` send (0–1). |
 | `detune_cents` | `0.0` | Pitch offset (cents). |
 | `slide` | `None` | Glide in semitones or to note. |
-| `target_note` | `None` | Glide target (vs `slide`). |
-| `slide_dur` | `0.0` | Glide beats (0 = whole note). |
+| `target_note` | `None` | Glide target note. |
+| `slide_dur` | `0.0` | Glide beats (0 = full). |
 | `vibrato_rate` | `0.0` | Hz (4–7 vocal). |
 | `vibrato_depth` | `0.0` | Semitones (0.2–0.6). |
-| `vibrato_delay` | `0.0` | Beats before vibrato. |
+| `vibrato_delay` | `0.0` | Pre-vibrato beats. |
 | `vibrato_onset` | `0.0` | Vibrato ramp beats. |
 | `noise` | `0.0` | Attack noise (0–1); `noise_cutoff`. |
-| `body` | `None` | Body (`"violin"|"viola"|"cello"|"guitar"|"oud"|"horn"|"flute"|"voice"`). |
+| `body` | `None` | `"violin"|"viola"|"cello"|"guitar"|"oud"|"horn"|"flute"|"voice"`. |
 | `synth` | `None` | Synth override. |
 
 ### Native Synths
@@ -129,7 +128,7 @@ Callables sample at onset; `[(beat, val), ...]` on `note`, `amp`, `pan`, `cutoff
 
 ## Reading the report
 
-- Top-level keys: `ok`, `tracks` (not `results`), `warnings`, `info`, `errors`, `stdout`, `script`, `estimated_render_seconds` (`seed` in `render`). Top-level `warnings` (and `info`) already contains every `tracks[*].warnings` entry (don't concatenate). Fix all `warnings`.
-- `pre_limiter_peak` > 1.0 warns and sets `suggested_gain_reduction_db`: pass it to `run_track(gain_db=...)` or lower amps.
-- `peak_db` (`true_peak_db` dBTP) target -3 to -1 dBFS; `lufs` -16 to -10. Track/sections report `lufs`, `loudness_range_lu`, `climax_headroom_db`, `gain_reduction_db` (`max`/`mean`, `fx("compressor")` only, not the master limiter; also `buses`), `distortion_db` (`max`/`mean` dB rel. to output; also `buses`), `pre_limiter_peak`, `max_polyphony`, `mean_polyphony`, `max_onsets_10ms` (`groove(jitter=...)`). Section `lufs` is the arc; don't scale sections to move it.
-- Thread/stem `peak`/`rms_db`, `centroid_hz`, `crest_db` are post-insert chain (`check --audio`, `render`, `--stems`; stems + send buses sum to master excl. limiter/shared nonlinear FX): trust over `max_amp_arg`.
+- Keys: `ok`, `tracks` (not `results`), `warnings`, `info`, `errors`, `stdout`, `script`, `estimated_render_seconds` (`seed` in `render`). Top-level `warnings`/`info` already contains every `tracks[*].warnings` (don't concatenate). Fix all `warnings`.
+- `pre_limiter_peak` > 1.0 sets `suggested_gain_reduction_db`: pass to `run_track(gain_db=...)` or lower amps.
+- `peak_db` (`true_peak_db` dBTP) target -3 to -1 dBFS; `lufs` -16 to -10. Track/sections report `lufs`, `loudness_range_lu`, `climax_headroom_db`, `gain_reduction_db` (`max`/`mean`, `fx("compressor")` only, not the master limiter; also `buses`), `distortion_db` (`max`/`mean` dB rel. to output; also `buses`), `pre_limiter_peak`, `max_polyphony`, `mean_polyphony`, `max_onsets_10ms` (`groove(jitter=...)`). Section `lufs` = arc; don't flatten.
+- Thread/stem `peak`/`rms_db`, `centroid_hz`, `crest_db` are post-insert chain (`check --audio`, `render`, `--stems`; stems + send buses sum to master excl. limiter/nonlinear FX): trust over `max_amp_arg`.
