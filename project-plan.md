@@ -28,7 +28,7 @@ Let the composing agent propose local `10–20 s` musical changes to an individu
     - `monochord suggest clear [target] [--json]`: deletes `_suggestions/` once approved changes have been implemented and re-rendered.
   - **Tests (`tests/test_suggest.py`):** Cover `10–20 s` validation (and track-end clamping), suite rejection, `_suggestions` exclusion in `monochord inspect` and `play` slots, fast excerpt render parity, silent-proposal failure, `timing_matches` true vs false detection (tempo/sleep edits), helper-to-stem diff attribution, `status --json`, and `clear`.
 
-- **1.2: Full-song splice & on-the-fly A/B transport controller (`monochord/suggest.py`)**
+- **1.2 [Done]: Full-song splice & on-the-fly A/B transport controller (`monochord/suggest.py`)**
   - **Full-song baseline + isolated 1-by-1 suggestion splice:** Stream the full `render/song.wav` via `SeekableWavReader` so the user can listen anywhere in the piece. Only the currently selected suggestion is active when toggled to `SUGGESTION` (`AFTER`); all other suggestions stay bypassed until selected.
   - **Seamless crossfade & instant A/B flip:**
     - Playing across `start_s` with `SUGGESTION` active crossfades (~20 ms equal-power/linear ramp, sample-accurate in the audio feeder) from `render/song.wav` into `clip.wav`.

@@ -47,7 +47,7 @@ import re
 import shutil
 import struct
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import wave
 
 import numpy as np
@@ -56,12 +56,18 @@ from monochord.core.samples import get_active_project_path, set_active_project_p
 from monochord.dsl.threads import set_session
 from monochord.loudness import WavStreamReader, read_wav_info
 from monochord.player import (
+    ActiveStemState,
     MovementTrace,
+    SectionMarker,
     SeekableWavReader,
+    StemTrace,
+    TimelineMeterMap,
+    TimelinePosition,
     _EXCLUDED_SUITE_SCRIPTS,
     _extract_run_track_output_wav,
     _natural_sort_key,
     _trace_movement_script_impl,
+    format_beat_in_bar,
     format_mmss,
     trace_movement_script,
     validate_nonneg_seconds,
@@ -500,7 +506,7 @@ def list_suggestion_ids(suggestions_dir: str) -> List[str]:
 
 
 def load_decisions(suggestions_dir: str) -> Dict[str, Dict[str, Any]]:
-    """Reads `_suggestions/decisions.json` and returns `{id: {'status', 'decided_at', 'baseline_sha'}}`."""
+    """Reads `_suggestions/decisions.json` and returns `{id: {'status', 'title', 'decided_at', 'baseline_sha'}}`."""
     dec_path = os.path.join(suggestions_dir, DECISIONS_FILENAME)
     if not os.path.isfile(dec_path):
         return {}
@@ -529,11 +535,14 @@ def load_decisions(suggestions_dir: str) -> Dict[str, Dict[str, Any]]:
                     f"invalid decision status {val.get('status')!r} for {k!r} in {DECISIONS_FILENAME}; "
                     f"valid choices: {', '.join(repr(s) for s in VALID_DECISION_STATUSES)}"
                 )
-            result[k] = {
+            entry: Dict[str, Any] = {
                 "status": st,
                 "decided_at": val.get("decided_at"),
                 "baseline_sha": val.get("baseline_sha"),
             }
+            if val.get("title") is not None:
+                entry["title"] = str(val["title"])
+            result[k] = entry
     return result
 
 
@@ -542,6 +551,7 @@ def save_decision(
     suggestion_id: str,
     status: str,
     baseline_sha: Optional[str] = None,
+    title: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Atomically updates `suggestion_id`'s decision (`accepted` | `rejected` | `pending`) in `decisions.json`."""
     validate_suggestion_id(suggestion_id)
@@ -551,12 +561,14 @@ def save_decision(
             f"invalid decision status {status!r}; valid choices: {', '.join(repr(s) for s in VALID_DECISION_STATUSES)}"
         )
     existing = load_decisions(suggestions_dir)
+    prev_title = existing.get(suggestion_id, {}).get("title")
+    eff_title = title if title is not None else prev_title
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    entry = {
-        "status": clean_status,
-        "decided_at": now_iso,
-        "baseline_sha": baseline_sha,
-    }
+    entry: Dict[str, Any] = {"status": clean_status}
+    if eff_title is not None:
+        entry["title"] = str(eff_title)
+    entry["decided_at"] = now_iso
+    entry["baseline_sha"] = baseline_sha
     existing[suggestion_id] = entry
     dec_path = os.path.join(suggestions_dir, DECISIONS_FILENAME)
     _atomic_write_json(dec_path, {"decisions": existing})
@@ -1921,6 +1933,1539 @@ def format_suggest_clear_report(report: Dict[str, Any]) -> str:
             f"from {report['suggestions_dir']}"
         )
     return f"monochord suggest clear: nothing to remove ({report['suggestions_dir']} does not exist)"
+
+
+# ---------------------------------------------------------------------------
+# 5. Full-Song Splice & On-The-Fly A/B Transport Controller
+# ---------------------------------------------------------------------------
+
+VALID_SOURCE_MODES = ("suggestion", "original")
+
+
+@dataclass(frozen=True)
+class SuggestionItem:
+    """Immutable view of one rendered suggestion with sample-frame splice bounds and review status."""
+
+    index: int
+    id: str
+    title: str
+    summary: str
+    rationale: str
+    section: Optional[str]
+    scope: Optional[str]
+    implementation: Optional[str]
+    start_s: float
+    duration_s: float
+    end_s: float
+    effective_end_s: float
+    clip_start_s: float
+    clip_end_s: float
+    pad_pre_s: float
+    pad_post_s: float
+    detected_change_s: Optional[float]
+    timing_matches: bool
+    orig_duration_s: float
+    sug_duration_s: float
+    diff_stems: Tuple[str, ...]
+    diff_lines: int
+    line_status: Dict[str, Any]
+    diff_text: str
+    warnings: Tuple[str, ...]
+    baseline_sha: Optional[str]
+    rendered_at: Optional[str]
+    status: str  # "accepted" | "rejected" | "pending"
+    decided_at: Optional[str]
+    stale: bool
+    script_path: str
+    clip_path: str
+    diff_path: str
+    metadata_path: str
+    start_frame: int
+    nominal_end_frame: int
+    effective_end_frame: int
+    clip_start_frame: int
+    clip_end_frame: int
+
+
+@dataclass
+class _LoadedSuggestion:
+    """Internal holder pairing a `SuggestionItem` with its open `SeekableWavReader`."""
+
+    item: SuggestionItem
+    clip_reader: SeekableWavReader
+    script_mtime: float = 0.0
+
+
+@dataclass(frozen=True)
+class _DynamicCrossfade:
+    """In-flight ~20 ms transition ramp triggered by mid-window A/B flip or mid-splice `j`/`k` browse."""
+
+    start_frame: int
+    end_frame: int
+    loaded: _LoadedSuggestion
+    start_weight: float
+    end_weight: float
+
+
+@dataclass(frozen=True)
+class SuggestSnapshot:
+    """Complete immutable view state at the audible playhead for Priority 1.3's Cairo review UI."""
+
+    title: str
+    script_path: str
+    baseline_wav: str
+    position_seconds: float
+    total_seconds: float
+    baseline_seconds: float
+    playing: bool
+    scrubbing: bool
+    source_mode: str  # "suggestion" | "original"
+    in_suggestion_window: bool
+    suggestion_audible: bool
+    selected_index: int
+    selected: Optional[SuggestionItem]
+    suggestions: Tuple[SuggestionItem, ...]
+    position: TimelinePosition
+    section: Optional[SectionMarker]
+    trace: MovementTrace
+    orig_trace: MovementTrace
+    sug_trace: Optional[MovementTrace]
+    diff_stem_names: Tuple[str, ...]
+    diff_stems: Tuple[StemTrace, ...]
+    diff_stem_states: Tuple[ActiveStemState, ...]
+    line_status: Dict[str, Any]
+    suggestion_line_status: Dict[str, Any]
+    diff_text: str
+    diff_lines: Tuple[str, ...]
+    flush_epoch: int
+    sample_rate: int
+    channels: int
+    format_label: str
+    agent_ref: str
+
+
+_EMPTY_LINE_STATUS: Dict[str, Any] = {"lines": {}, "deleted_after": {}}
+
+
+def _copy_line_status(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"lines": {}, "deleted_after": {}}
+    raw_lines = raw.get("lines")
+    raw_del = raw.get("deleted_after")
+    lines_cp = {str(k): str(v) for k, v in raw_lines.items()} if isinstance(raw_lines, dict) else {}
+    del_cp: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw_del, dict):
+        for k, v in raw_del.items():
+            if isinstance(v, dict):
+                del_cp[str(k)] = {
+                    "count": int(v.get("count", 0) or 0),
+                    "preview": str(v.get("preview", "") or ""),
+                }
+    return {"lines": lines_cp, "deleted_after": del_cp}
+
+
+def _trace_suggestion_script(
+    sug_script_path: str,
+    script_dir: str,
+    sug_id: str,
+    fallback_duration: float,
+) -> MovementTrace:
+    """Traces `_suggestions/<id>/song.py` in `script_dir` context without leaving temp `.py` files."""
+    abs_sug = os.path.abspath(sug_script_path)
+    if not os.path.isfile(abs_sug):
+        return MovementTrace(
+            script_path=None,
+            source_lines=(),
+            statement_spans={},
+            const_names=(),
+            func_names=(),
+            timeline_seconds=fallback_duration,
+            meter_map=TimelineMeterMap.default(fallback_duration),
+            sections=(),
+            stems=(),
+            duration_seconds=fallback_duration,
+        )
+
+    with open(abs_sug, "r", encoding="utf-8") as f:
+        sug_source = f.read()
+
+    pid_tid = f"{os.getpid()}_{threading.get_ident()}"
+    tmp_script = os.path.join(script_dir, f".suggest_trace_{sug_id}_{pid_tid}.py")
+    try:
+        with open(tmp_script, "w", encoding="utf-8") as f:
+            f.write(sug_source)
+        tr, _ = _trace_movement_script_impl(
+            tmp_script,
+            fallback_duration=fallback_duration,
+            raise_on_error=False,
+        )
+        tr.script_path = abs_sug
+        return tr
+    finally:
+        if os.path.exists(tmp_script):
+            try:
+                os.remove(tmp_script)
+            except OSError:
+                pass
+
+
+class SuggestController:
+    """Sample-accurate full-song splice & on-the-fly A/B transport controller for `monochord suggest`."""
+
+    XFADE_SECONDS = 0.020
+    FADEOUT_SECONDS = 0.030
+    DEFAULT_PREROLL_SECONDS = 3.0
+    JUMP_SECONDS = 5.0
+
+    def __init__(
+        self,
+        target: Union[str, SuggestTarget] = ".",
+        baseline_wav: Optional[str] = None,
+        initial_seconds: float = 0.0,
+        initial_source_mode: str = "suggestion",
+        selected_id: Optional[str] = None,
+    ) -> None:
+        init_s = validate_nonneg_seconds(initial_seconds, "initial_seconds")
+        clean_mode = str(initial_source_mode).strip().lower()
+        if clean_mode not in VALID_SOURCE_MODES:
+            raise ValueError(
+                f"invalid initial_source_mode {initial_source_mode!r}; "
+                f"valid choices: {', '.join(repr(m) for m in VALID_SOURCE_MODES)}"
+            )
+
+        self.target: SuggestTarget = (
+            target if isinstance(target, SuggestTarget) else resolve_suggest_target(target)
+        )
+        self.baseline_wav: str = (
+            os.path.abspath(baseline_wav)
+            if baseline_wav is not None
+            else resolve_baseline_wav(self.target, render_baseline=False)
+        )
+
+        self._lock = threading.RLock()
+        self._trace_lock = threading.Lock()
+
+        self.baseline_reader = SeekableWavReader(self.baseline_wav)
+        try:
+            self.sample_rate: int = int(self.baseline_reader.sample_rate)
+            self.channels: int = int(self.baseline_reader.channels)
+            self.format_label: str = str(self.baseline_reader.format_label)
+            self.baseline_frames: int = int(self.baseline_reader.n_frames)
+            self.baseline_duration_seconds: float = float(self.baseline_reader.duration_seconds)
+
+            self._xfade_frames: int = max(1, int(round(self.XFADE_SECONDS * self.sample_rate)))
+            self._fadeout_frames: int = max(1, int(round(self.FADEOUT_SECONDS * self.sample_rate)))
+
+            self.baseline_sha: str = (
+                compute_file_sha256(self.target.script_path)
+                if os.path.isfile(self.target.script_path)
+                else ""
+            )
+
+            self._loaded: List[_LoadedSuggestion] = []
+            self._orig_trace: Optional[MovementTrace] = None
+            self._orig_trace_sha: str = ""
+            self._sug_traces: Dict[str, Tuple[float, MovementTrace]] = {}
+
+            self._selected_index: int = -1
+            self._source_mode: str = clean_mode
+            self._playing: bool = False
+            self._scrubbing: bool = False
+            self._was_playing_before_scrub: bool = False
+            self._auto_stopped: bool = False
+            self._flush_epoch: int = 0
+            self._dynamic_xfade: Optional[_DynamicCrossfade] = None
+
+            self._load_suggestions_unlocked(preferred_id=selected_id)
+
+            sel = self._selected_loaded_unlocked()
+            max_init_f = self._max_seek_frame_unlocked(
+                self._source_mode, sel.item if sel is not None else None
+            )
+            self._cursor_frame: int = max(
+                0, min(max_init_f, int(round(init_s * self.sample_rate)))
+            )
+            self._skip_entry_xfade: bool = bool(
+                sel is not None and self._cursor_frame >= sel.item.start_frame
+            )
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Closes the baseline WAV reader and all loaded suggestion `clip.wav` readers."""
+        with self._lock:
+            self._playing = False
+            self._dynamic_xfade = None
+            loaded = list(self._loaded)
+            self._loaded.clear()
+            self._selected_index = -1
+            base_rdr = getattr(self, "baseline_reader", None)
+        for entry in loaded:
+            try:
+                entry.clip_reader.close()
+            except Exception:
+                pass
+        if base_rdr is not None:
+            try:
+                base_rdr.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "SuggestController":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # Suggestion Loading & Reloading
+    # ------------------------------------------------------------------
+
+    def _build_loaded_suggestion(
+        self,
+        index: int,
+        sid: str,
+        decisions: Dict[str, Dict[str, Any]],
+        orig_source_cache: List[Optional[str]],
+    ) -> Optional[_LoadedSuggestion]:
+        sug_dir = os.path.join(self.target.suggestions_dir, sid)
+        meta_path = os.path.join(sug_dir, SUGGESTION_META_FILENAME)
+        script_p = os.path.join(sug_dir, SUGGESTION_SCRIPT_FILENAME)
+        diff_p = os.path.join(sug_dir, SUGGESTION_DIFF_FILENAME)
+        clip_p = os.path.join(sug_dir, SUGGESTION_CLIP_FILENAME)
+
+        if not os.path.isfile(meta_path) or not _is_valid_wav_file(clip_p):
+            return None
+
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                raw_meta = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"suggestion {sid!r}: invalid {SUGGESTION_META_FILENAME}: {exc}") from exc
+
+        if not isinstance(raw_meta, dict):
+            raise ValueError(f"suggestion {sid!r}: {SUGGESTION_META_FILENAME} must contain a JSON object")
+
+        clip_reader = SeekableWavReader(clip_p)
+        try:
+            if int(clip_reader.sample_rate) != self.sample_rate:
+                raise ValueError(
+                    f"suggestion {sid!r}: clip.wav sample rate ({clip_reader.sample_rate} Hz) "
+                    f"does not match baseline WAV ({self.sample_rate} Hz)"
+                )
+
+            sr_f = float(max(1, self.sample_rate))
+            start_s = max(0.0, float(raw_meta.get("start_s", 0.0) or 0.0))
+            duration_s = max(
+                0.0,
+                float(
+                    raw_meta["duration_s"]
+                    if raw_meta.get("duration_s") is not None
+                    else clip_reader.duration_seconds
+                ),
+            )
+            end_s = round(start_s + duration_s, 6)
+
+            raw_clip_start = raw_meta.get("clip_start_s")
+            clip_start_s = max(0.0, float(raw_clip_start)) if raw_clip_start is not None else start_s
+            clip_start_frame = max(0, int(round(clip_start_s * sr_f)))
+            clip_end_frame = clip_start_frame + int(clip_reader.n_frames)
+            clip_end_s = round(clip_end_frame / sr_f, 6)
+            pad_pre_s = round(
+                float(raw_meta["pad_pre_s"])
+                if raw_meta.get("pad_pre_s") is not None
+                else max(0.0, start_s - (clip_start_frame / sr_f)),
+                6,
+            )
+
+            timing_matches = bool(raw_meta.get("timing_matches", True))
+            orig_dur_s = float(
+                raw_meta["orig_duration_s"]
+                if raw_meta.get("orig_duration_s") is not None
+                else self.baseline_duration_seconds
+            )
+            has_sug_dur = raw_meta.get("sug_duration_s") is not None
+            sug_dur_s = float(
+                raw_meta["sug_duration_s"]
+                if has_sug_dur
+                else (orig_dur_s if timing_matches else clip_end_s)
+            )
+
+            start_frame = max(0, int(round(start_s * sr_f)))
+            nominal_end_frame = max(start_frame, int(round((start_s + duration_s) * sr_f)))
+            if timing_matches:
+                effective_end_frame = max(
+                    start_frame,
+                    min(nominal_end_frame, clip_end_frame, self.baseline_frames),
+                )
+            else:
+                sug_end_frame = (
+                    max(start_frame, int(round(sug_dur_s * sr_f)))
+                    if has_sug_dur
+                    else clip_end_frame
+                )
+                effective_end_frame = max(
+                    start_frame,
+                    min(nominal_end_frame, clip_end_frame, sug_end_frame),
+                )
+
+            effective_end_s = round(effective_end_frame / sr_f, 6)
+            pad_post_s = round(
+                float(raw_meta["pad_post_s"])
+                if raw_meta.get("pad_post_s") is not None
+                else max(0.0, clip_end_s - effective_end_s),
+                6,
+            )
+
+            diff_text = ""
+            if os.path.isfile(diff_p):
+                try:
+                    with open(diff_p, "r", encoding="utf-8") as f:
+                        diff_text = f.read()
+                except OSError:
+                    diff_text = ""
+            elif os.path.isfile(script_p) and os.path.isfile(self.target.script_path):
+                if orig_source_cache[0] is None:
+                    with open(self.target.script_path, "r", encoding="utf-8") as f:
+                        orig_source_cache[0] = f.read()
+                with open(script_p, "r", encoding="utf-8") as f:
+                    sug_src = f.read()
+                diff_text, _, computed_ls, _, _ = compute_line_diff(
+                    orig_source=orig_source_cache[0] or "",
+                    sug_source=sug_src,
+                    fromfile=os.path.basename(self.target.script_path),
+                    tofile=f"{SUGGESTIONS_DIR_NAME}/{sid}/{SUGGESTION_SCRIPT_FILENAME}",
+                )
+                if "line_status" not in raw_meta:
+                    raw_meta["line_status"] = computed_ls
+
+            dec = decisions.get(sid, {})
+            dec_status = str(dec.get("status", "pending")).strip().lower()
+            if dec_status not in VALID_DECISION_STATUSES:
+                dec_status = "pending"
+
+            rec_sha = raw_meta.get("baseline_sha")
+            dec_sha = dec.get("baseline_sha")
+            is_stale = bool(
+                self.baseline_sha
+                and (
+                    (rec_sha and rec_sha != self.baseline_sha)
+                    or (dec_sha and dec_sha != self.baseline_sha)
+                )
+            )
+
+            det_raw = raw_meta.get("detected_change_s")
+            det_s = float(det_raw) if isinstance(det_raw, (int, float)) and not isinstance(det_raw, bool) else None
+
+            raw_stems = raw_meta.get("diff_stems") or ()
+            diff_stems = tuple(str(s) for s in raw_stems if isinstance(s, str) and s)
+            raw_warns = raw_meta.get("warnings") or ()
+            warnings_tup = tuple(str(w) for w in raw_warns if w is not None)
+
+            script_mtime = 0.0
+            if os.path.isfile(script_p):
+                try:
+                    script_mtime = os.stat(script_p).st_mtime
+                except OSError:
+                    script_mtime = 0.0
+
+            item = SuggestionItem(
+                index=index,
+                id=sid,
+                title=str(raw_meta.get("title") or sid),
+                summary=str(raw_meta.get("summary") or ""),
+                rationale=str(raw_meta.get("rationale") or ""),
+                section=str(raw_meta["section"]) if raw_meta.get("section") is not None else None,
+                scope=str(raw_meta["scope"]) if raw_meta.get("scope") is not None else None,
+                implementation=(
+                    str(raw_meta["implementation"])
+                    if raw_meta.get("implementation") is not None
+                    else None
+                ),
+                start_s=round(start_s, 4),
+                duration_s=round(duration_s, 4),
+                end_s=end_s,
+                effective_end_s=effective_end_s,
+                clip_start_s=round(clip_start_frame / sr_f, 6),
+                clip_end_s=clip_end_s,
+                pad_pre_s=pad_pre_s,
+                pad_post_s=pad_post_s,
+                detected_change_s=det_s,
+                timing_matches=timing_matches,
+                orig_duration_s=round(orig_dur_s, 4),
+                sug_duration_s=round(sug_dur_s, 4),
+                diff_stems=diff_stems,
+                diff_lines=int(raw_meta.get("diff_lines", 0) or 0),
+                line_status=_copy_line_status(raw_meta.get("line_status")),
+                diff_text=diff_text,
+                warnings=warnings_tup,
+                baseline_sha=str(rec_sha) if rec_sha is not None else None,
+                rendered_at=str(raw_meta["rendered_at"]) if raw_meta.get("rendered_at") is not None else None,
+                status=dec_status,
+                decided_at=str(dec["decided_at"]) if dec.get("decided_at") is not None else None,
+                stale=is_stale,
+                script_path=os.path.abspath(script_p),
+                clip_path=os.path.abspath(clip_p),
+                diff_path=os.path.abspath(diff_p),
+                metadata_path=os.path.abspath(meta_path),
+                start_frame=start_frame,
+                nominal_end_frame=nominal_end_frame,
+                effective_end_frame=effective_end_frame,
+                clip_start_frame=clip_start_frame,
+                clip_end_frame=clip_end_frame,
+            )
+            return _LoadedSuggestion(item=item, clip_reader=clip_reader, script_mtime=script_mtime)
+        except Exception:
+            clip_reader.close()
+            raise
+
+    def _load_suggestions_unlocked(self, preferred_id: Optional[str] = None) -> None:
+        self.baseline_sha = (
+            compute_file_sha256(self.target.script_path)
+            if os.path.isfile(self.target.script_path)
+            else ""
+        )
+        decisions = load_decisions(self.target.suggestions_dir)
+        ids = list_suggestion_ids(self.target.suggestions_dir)
+        orig_source_cache: List[Optional[str]] = [None]
+
+        new_loaded: List[_LoadedSuggestion] = []
+        try:
+            for sid in ids:
+                built = self._build_loaded_suggestion(
+                    index=len(new_loaded),
+                    sid=sid,
+                    decisions=decisions,
+                    orig_source_cache=orig_source_cache,
+                )
+                if built is not None:
+                    new_loaded.append(built)
+        except Exception:
+            for entry in new_loaded:
+                entry.clip_reader.close()
+            raise
+
+        old_loaded = list(self._loaded)
+        self._dynamic_xfade = None
+        self._loaded = new_loaded
+
+        if not new_loaded:
+            self._selected_index = -1
+        elif preferred_id is not None:
+            matched_idx = next(
+                (i for i, e in enumerate(new_loaded) if e.item.id == preferred_id),
+                None,
+            )
+            if matched_idx is not None:
+                self._selected_index = matched_idx
+            else:
+                self._selected_index = max(0, min(len(new_loaded) - 1, max(0, self._selected_index)))
+        else:
+            self._selected_index = max(0, min(len(new_loaded) - 1, max(0, self._selected_index)))
+
+        for old_entry in old_loaded:
+            try:
+                old_entry.clip_reader.close()
+            except Exception:
+                pass
+
+    def reload_suggestions(self) -> int:
+        """Reloads `_suggestions/` and `decisions.json` in place, returning the rendered suggestion count."""
+        with self._lock:
+            prev_sel = self._selected_loaded_unlocked()
+            prev_id = prev_sel.item.id if prev_sel is not None else None
+            self._load_suggestions_unlocked(preferred_id=prev_id)
+            sel = self._selected_loaded_unlocked()
+            max_f = self._max_seek_frame_unlocked(
+                self._source_mode, sel.item if sel is not None else None
+            )
+            if self._cursor_frame > max_f:
+                self._cursor_frame = max_f
+                self._playing = False
+            self._skip_entry_xfade = bool(
+                sel is not None and self._cursor_frame >= sel.item.start_frame
+            )
+            self._flush_epoch += 1
+            return len(self._loaded)
+
+    # ------------------------------------------------------------------
+    # Properties & Internal Helpers
+    # ------------------------------------------------------------------
+
+    def _selected_loaded_unlocked(self) -> Optional[_LoadedSuggestion]:
+        if 0 <= self._selected_index < len(self._loaded):
+            return self._loaded[self._selected_index]
+        return None
+
+    def _max_seek_frame_unlocked(
+        self,
+        source_mode: str,
+        sel_item: Optional[SuggestionItem],
+    ) -> int:
+        if (
+            source_mode == "suggestion"
+            and sel_item is not None
+            and not sel_item.timing_matches
+            and sel_item.effective_end_frame > self.baseline_frames
+        ):
+            return sel_item.effective_end_frame
+        return self.baseline_frames
+
+    def _audible_frame_unlocked(self, queued_seconds: float = 0.0) -> int:
+        if not self._playing and not self._auto_stopped:
+            return self._cursor_frame
+        q_f = 0
+        if math.isfinite(float(queued_seconds)) and float(queued_seconds) > 0.0:
+            q_f = max(0, int(round(float(queued_seconds) * self.sample_rate)))
+        return max(0, self._cursor_frame - q_f)
+
+    def _is_audibly_playing_unlocked(self, queued_seconds: float = 0.0) -> bool:
+        if self._playing:
+            return True
+        q_sec = float(queued_seconds) if math.isfinite(float(queued_seconds)) else 0.0
+        if self._auto_stopped and q_sec > 1e-4:
+            return self._audible_frame_unlocked(q_sec) < self._cursor_frame
+        return False
+
+    @property
+    def cursor_frame(self) -> int:
+        with self._lock:
+            return self._cursor_frame
+
+    @property
+    def position_seconds(self) -> float:
+        with self._lock:
+            return self._cursor_frame / float(max(1, self.sample_rate))
+
+    def audible_position_seconds(self, queued_seconds: float = 0.0) -> float:
+        """Returns the audible playback timestamp compensating for `queued_seconds` in SDL's queue."""
+        with self._lock:
+            return self._audible_frame_unlocked(queued_seconds) / float(max(1, self.sample_rate))
+
+    @property
+    def total_seconds(self) -> float:
+        with self._lock:
+            sel = self._selected_loaded_unlocked()
+            max_f = self._max_seek_frame_unlocked(
+                self._source_mode, sel.item if sel is not None else None
+            )
+            return max_f / float(max(1, self.sample_rate))
+
+    @property
+    def playing(self) -> bool:
+        with self._lock:
+            return self._playing
+
+    @property
+    def scrubbing(self) -> bool:
+        with self._lock:
+            return self._scrubbing
+
+    @property
+    def source_mode(self) -> str:
+        with self._lock:
+            return self._source_mode
+
+    @property
+    def selected_index(self) -> int:
+        with self._lock:
+            return self._selected_index
+
+    @property
+    def selected_suggestion(self) -> Optional[SuggestionItem]:
+        with self._lock:
+            sel = self._selected_loaded_unlocked()
+            return sel.item if sel is not None else None
+
+    @property
+    def suggestions(self) -> Tuple[SuggestionItem, ...]:
+        with self._lock:
+            return tuple(e.item for e in self._loaded)
+
+    @property
+    def flush_epoch(self) -> int:
+        with self._lock:
+            return self._flush_epoch
+
+    @property
+    def audio_flush_generation(self) -> int:
+        with self._lock:
+            return self._flush_epoch
+
+    # ------------------------------------------------------------------
+    # Splice Geometry & Instantaneous Blend Weight Evaluation
+    # ------------------------------------------------------------------
+
+    def _splice_bounds_unlocked(
+        self, item: SuggestionItem
+    ) -> Tuple[int, int, int, int, int, int, int]:
+        """Returns `(start_f, entry_lo, entry_hi, win_end_f, exit_lo, exit_hi, splice_hi)`."""
+        start_f = item.start_frame
+        win_end_f = item.effective_end_frame
+        if start_f > 0 and not self._skip_entry_xfade:
+            entry_lo = start_f
+            entry_hi = min(win_end_f, start_f + self._xfade_frames)
+        else:
+            entry_lo = start_f
+            entry_hi = start_f
+
+        if item.timing_matches:
+            if win_end_f >= self.baseline_frames:
+                exit_lo = win_end_f
+                exit_hi = win_end_f
+                splice_hi = min(win_end_f, self.baseline_frames)
+            else:
+                post_avail = max(
+                    0,
+                    min(
+                        self._xfade_frames,
+                        item.clip_end_frame - win_end_f,
+                        self.baseline_frames - win_end_f,
+                    ),
+                )
+                exit_hi = win_end_f + post_avail
+                exit_lo = max(entry_hi, exit_hi - self._xfade_frames)
+                splice_hi = exit_hi
+        else:
+            exit_lo = win_end_f
+            exit_hi = win_end_f
+            splice_hi = win_end_f
+
+        return start_f, entry_lo, entry_hi, win_end_f, exit_lo, exit_hi, splice_hi
+
+    def _eval_active_blend_at_frame_unlocked(
+        self, frame: int
+    ) -> Tuple[Optional[_LoadedSuggestion], float]:
+        """Evaluates `(active_loaded_suggestion, blend_weight)` at exact song `frame`."""
+        xf = self._dynamic_xfade
+        if xf is not None and frame < xf.end_frame:
+            if frame <= xf.start_frame:
+                return xf.loaded, float(xf.start_weight)
+            xf_len = max(1, xf.end_frame - xf.start_frame)
+            k = float(frame - xf.start_frame)
+            r = 0.5 * (1.0 - math.cos(math.pi * (k + 1.0) / float(xf_len + 1)))
+            return xf.loaded, float(xf.start_weight + (xf.end_weight - xf.start_weight) * r)
+
+        sel = self._selected_loaded_unlocked()
+        if self._source_mode != "suggestion" or sel is None:
+            return sel, 0.0
+
+        start_f, entry_lo, entry_hi, _win_end_f, exit_lo, exit_hi, splice_hi = (
+            self._splice_bounds_unlocked(sel.item)
+        )
+        if frame < start_f or frame >= splice_hi:
+            return sel, 0.0
+        if entry_lo <= frame < entry_hi:
+            n_in = max(1, entry_hi - entry_lo)
+            k_in = float(frame - entry_lo)
+            return sel, 0.5 * (1.0 - math.cos(math.pi * (k_in + 1.0) / float(n_in + 1)))
+        if sel.item.timing_matches and exit_lo <= frame < exit_hi:
+            n_out = max(1, exit_hi - exit_lo)
+            k_out = float(frame - exit_lo)
+            return sel, 0.5 * (1.0 + math.cos(math.pi * (k_out + 1.0) / float(n_out + 1)))
+        return sel, 1.0
+
+    # ------------------------------------------------------------------
+    # Source Mode Flip (`Tab` / `a` / `b`), Browse (`j`/`k`), Audition (`Enter`/`c`)
+    # ------------------------------------------------------------------
+
+    def set_source_mode(self, mode: str, queued_seconds: float = 0.0) -> str:
+        """Sets `source_mode` (`'suggestion'` or `'original'`), crossfading on the fly inside `[start_s, end_s]`."""
+        clean_mode = str(mode).strip().lower()
+        if clean_mode not in VALID_SOURCE_MODES:
+            raise ValueError(
+                f"invalid source_mode {mode!r}; "
+                f"valid choices: {', '.join(repr(m) for m in VALID_SOURCE_MODES)}"
+            )
+
+        with self._lock:
+            if clean_mode == self._source_mode:
+                return self._source_mode
+
+            sel = self._selected_loaded_unlocked()
+            if sel is None:
+                self._source_mode = clean_mode
+                return self._source_mode
+
+            audibly_playing = self._is_audibly_playing_unlocked(queued_seconds)
+            audible_f = self._audible_frame_unlocked(queued_seconds)
+            active_sug, cur_w = self._eval_active_blend_at_frame_unlocked(audible_f)
+            start_f, _e_lo, _e_hi, win_end_f, _x_lo, _x_hi, splice_hi = (
+                self._splice_bounds_unlocked(sel.item)
+            )
+
+            # Switching to `"original"` when past `baseline_frames` (longer `timing_matches=False` clip)
+            if clean_mode == "original" and audible_f >= self.baseline_frames:
+                self._source_mode = "original"
+                self._cursor_frame = self.baseline_frames
+                self._playing = False
+                self._auto_stopped = False
+                self._dynamic_xfade = None
+                self._skip_entry_xfade = (self._cursor_frame >= start_f)
+                self._flush_epoch += 1
+                return self._source_mode
+
+            in_active_region = (start_f <= audible_f < splice_hi) or (
+                active_sug is not None and cur_w > 1e-4
+            )
+
+            if not in_active_region:
+                # Outside `[start_s, end_s]`: arm `source_mode` without glitching audio.
+                # Only rewind & flush if SDL's lookahead buffer already crossed `start_f`!
+                self._source_mode = clean_mode
+                self._skip_entry_xfade = (audible_f >= start_f)
+                if audibly_playing and audible_f < start_f < self._cursor_frame:
+                    self._cursor_frame = audible_f
+                    self._playing = True
+                    self._auto_stopped = False
+                    self._flush_epoch += 1
+                return self._source_mode
+
+            # Inside `[start_s, end_s]`: flip immediately at `audible_f` with a ~20 ms crossfade!
+            if not audibly_playing:
+                self._source_mode = clean_mode
+                self._dynamic_xfade = None
+                if clean_mode == "original" and self._cursor_frame > self.baseline_frames:
+                    self._cursor_frame = self.baseline_frames
+                self._skip_entry_xfade = (self._cursor_frame >= start_f)
+                self._flush_epoch += 1
+                return self._source_mode
+
+            if clean_mode == "original":
+                src_loaded = active_sug if active_sug is not None else sel
+                xf_end = min(
+                    audible_f + self._xfade_frames,
+                    src_loaded.item.clip_end_frame,
+                    self.baseline_frames,
+                )
+                if xf_end > audible_f and cur_w > 1e-4:
+                    self._dynamic_xfade = _DynamicCrossfade(
+                        start_frame=audible_f,
+                        end_frame=xf_end,
+                        loaded=src_loaded,
+                        start_weight=cur_w,
+                        end_weight=0.0,
+                    )
+                else:
+                    self._dynamic_xfade = None
+                self._source_mode = "original"
+                self._cursor_frame = audible_f
+                self._skip_entry_xfade = (audible_f >= start_f)
+                self._playing = True
+                self._auto_stopped = False
+                self._flush_epoch += 1
+            else:
+                sel_w = cur_w if active_sug is sel else 0.0
+                xf_end = min(
+                    audible_f + self._xfade_frames,
+                    win_end_f,
+                    sel.item.clip_end_frame,
+                )
+                if xf_end > audible_f and sel_w < 1.0 - 1e-4:
+                    self._dynamic_xfade = _DynamicCrossfade(
+                        start_frame=audible_f,
+                        end_frame=xf_end,
+                        loaded=sel,
+                        start_weight=sel_w,
+                        end_weight=1.0,
+                    )
+                else:
+                    self._dynamic_xfade = None
+                self._source_mode = "suggestion"
+                self._skip_entry_xfade = True
+                self._cursor_frame = audible_f
+                self._playing = True
+                self._auto_stopped = False
+                self._flush_epoch += 1
+
+            return self._source_mode
+
+    def flip_source(self, queued_seconds: float = 0.0) -> str:
+        """Toggles between `'suggestion'` and `'original'` (`Tab` key)."""
+        with self._lock:
+            target_mode = "original" if self._source_mode == "suggestion" else "suggestion"
+            return self.set_source_mode(target_mode, queued_seconds=queued_seconds)
+
+    def select_suggestion(
+        self, index: int, queued_seconds: float = 0.0
+    ) -> Optional[SuggestionItem]:
+        """Selects suggestion `index` (clamped) without seeking or pausing playback.
+
+        If playback was mid-splice inside the previously selected suggestion, smoothly crossfades
+        (~20 ms) back to baseline `render/song.wav`.
+        """
+        with self._lock:
+            if not self._loaded:
+                self._selected_index = -1
+                return None
+
+            new_idx = max(0, min(len(self._loaded) - 1, int(index)))
+            if new_idx == self._selected_index:
+                return self._loaded[new_idx].item
+
+            prev_sel = self._selected_loaded_unlocked()
+            prev_mode = self._source_mode
+            audibly_playing = self._is_audibly_playing_unlocked(queued_seconds)
+            audible_f = self._audible_frame_unlocked(queued_seconds)
+            active_sug, cur_w = self._eval_active_blend_at_frame_unlocked(audible_f)
+            was_mid_splice = bool(audibly_playing and active_sug is not None and cur_w > 1e-4)
+            prev_in_lookahead = bool(
+                audibly_playing
+                and prev_mode == "suggestion"
+                and prev_sel is not None
+                and audible_f < prev_sel.item.start_frame < self._cursor_frame
+            )
+
+            self._selected_index = new_idx
+            new_sel = self._loaded[new_idx]
+
+            if was_mid_splice and active_sug is not None:
+                self._source_mode = "original"
+                if audible_f >= self.baseline_frames:
+                    self._cursor_frame = self.baseline_frames
+                    self._playing = False
+                    self._auto_stopped = False
+                    self._dynamic_xfade = None
+                else:
+                    xf_end = min(
+                        audible_f + self._xfade_frames,
+                        active_sug.item.clip_end_frame,
+                        self.baseline_frames,
+                    )
+                    if xf_end > audible_f:
+                        self._dynamic_xfade = _DynamicCrossfade(
+                            start_frame=audible_f,
+                            end_frame=xf_end,
+                            loaded=active_sug,
+                            start_weight=cur_w,
+                            end_weight=0.0,
+                        )
+                    else:
+                        self._dynamic_xfade = None
+                    self._cursor_frame = audible_f
+                    self._playing = True
+                    self._auto_stopped = False
+                self._skip_entry_xfade = (self._cursor_frame >= new_sel.item.start_frame)
+                self._flush_epoch += 1
+            else:
+                if not audibly_playing and self._cursor_frame > self.baseline_frames:
+                    self._cursor_frame = self.baseline_frames
+                    self._source_mode = "original"
+                    self._auto_stopped = False
+                    self._skip_entry_xfade = (self._cursor_frame >= new_sel.item.start_frame)
+                    self._flush_epoch += 1
+                elif audibly_playing and prev_mode == "suggestion":
+                    self._skip_entry_xfade = (audible_f >= new_sel.item.start_frame)
+                    new_splice_hi = self._splice_bounds_unlocked(new_sel.item)[6]
+                    if new_sel.item.start_frame <= audible_f < new_splice_hi:
+                        # Keep baseline playing seamlessly rather than cutting mid-window on browse
+                        self._source_mode = "original"
+                        if prev_in_lookahead:
+                            self._cursor_frame = audible_f
+                            self._playing = True
+                            self._auto_stopped = False
+                            self._flush_epoch += 1
+                    else:
+                        new_in_lookahead = (
+                            audible_f < new_sel.item.start_frame < self._cursor_frame
+                        )
+                        if prev_in_lookahead or new_in_lookahead:
+                            self._cursor_frame = audible_f
+                            self._playing = True
+                            self._auto_stopped = False
+                            self._flush_epoch += 1
+                else:
+                    self._skip_entry_xfade = (self._cursor_frame >= new_sel.item.start_frame)
+
+            return new_sel.item
+
+    def select_suggestion_by_id(
+        self, suggestion_id: str, queued_seconds: float = 0.0
+    ) -> SuggestionItem:
+        """Selects a suggestion by `id`, raising `ValueError` listing valid IDs if not found."""
+        with self._lock:
+            for idx, entry in enumerate(self._loaded):
+                if entry.item.id == suggestion_id:
+                    res = self.select_suggestion(idx, queued_seconds=queued_seconds)
+                    assert res is not None
+                    return res
+            valid = ", ".join(repr(e.item.id) for e in self._loaded) or "(none)"
+            raise ValueError(
+                f"unknown suggestion id {suggestion_id!r}; available: {valid}"
+            )
+
+    def select_delta(
+        self, delta: int, queued_seconds: float = 0.0
+    ) -> Optional[SuggestionItem]:
+        """Selects next/previous suggestion (`+1` / `-1` for `j` / `k`) without seeking or pausing."""
+        with self._lock:
+            if not self._loaded:
+                return None
+            return self.select_suggestion(
+                self._selected_index + int(delta),
+                queued_seconds=queued_seconds,
+            )
+
+    def audition_selected(self, preroll_seconds: float = DEFAULT_PREROLL_SECONDS) -> float:
+        """Seeks to `max(0.0, selected.start_s - preroll_seconds)`, arms `'suggestion'`, and plays (`Enter`)."""
+        pre_s = validate_nonneg_seconds(preroll_seconds, "preroll_seconds")
+        with self._lock:
+            sel = self._selected_loaded_unlocked()
+            self._source_mode = "suggestion"
+            self._dynamic_xfade = None
+            self._auto_stopped = False
+            self._scrubbing = False
+            if sel is None:
+                self._cursor_frame = 0
+                self._skip_entry_xfade = False
+            else:
+                target_s = max(0.0, sel.item.start_s - pre_s)
+                max_f = self._max_seek_frame_unlocked("suggestion", sel.item)
+                target_f = max(0, min(max_f, int(round(target_s * self.sample_rate))))
+                self._cursor_frame = target_f
+                self._skip_entry_xfade = (target_f >= sel.item.start_frame)
+            self._playing = True
+            self._flush_epoch += 1
+            return self._cursor_frame / float(max(1, self.sample_rate))
+
+    def audition_suggestion(
+        self, index: int, preroll_seconds: float = DEFAULT_PREROLL_SECONDS
+    ) -> float:
+        """Selects suggestion `index` and immediately starts 3 s pre-roll audition (timeline pill click)."""
+        pre_s = validate_nonneg_seconds(preroll_seconds, "preroll_seconds")
+        with self._lock:
+            if self._loaded:
+                self._selected_index = max(0, min(len(self._loaded) - 1, int(index)))
+            return self.audition_selected(preroll_seconds=pre_s)
+
+    def jump_to_change(self) -> float:
+        """Seeks directly to `selected.start_s`, arms `'suggestion'`, and starts playing (`c` key)."""
+        with self._lock:
+            sel = self._selected_loaded_unlocked()
+            self._source_mode = "suggestion"
+            self._dynamic_xfade = None
+            self._auto_stopped = False
+            self._scrubbing = False
+            if sel is None:
+                self._cursor_frame = 0
+                self._skip_entry_xfade = False
+            else:
+                max_f = self._max_seek_frame_unlocked("suggestion", sel.item)
+                target_f = max(0, min(max_f, sel.item.start_frame))
+                self._cursor_frame = target_f
+                self._skip_entry_xfade = True
+            self._playing = True
+            self._flush_epoch += 1
+            return self._cursor_frame / float(max(1, self.sample_rate))
+
+    # ------------------------------------------------------------------
+    # Standard Transport & Scrubber Controls
+    # ------------------------------------------------------------------
+
+    def set_playing(self, state: bool, queued_seconds: float = 0.0) -> bool:
+        """Starts or pauses playback, compensating `queued_seconds` on pause."""
+        want = bool(state)
+        with self._lock:
+            audibly_playing = self._is_audibly_playing_unlocked(queued_seconds)
+            sel = self._selected_loaded_unlocked()
+            if want:
+                if self._playing:
+                    return True
+                max_f = self._max_seek_frame_unlocked(
+                    self._source_mode, sel.item if sel is not None else None
+                )
+                if not audibly_playing and self._cursor_frame >= max(
+                    1, max_f - int(round(0.01 * self.sample_rate))
+                ):
+                    self._cursor_frame = 0
+                elif audibly_playing:
+                    self._cursor_frame = self._audible_frame_unlocked(queued_seconds)
+                self._skip_entry_xfade = bool(
+                    sel is not None and self._cursor_frame >= sel.item.start_frame
+                )
+                self._dynamic_xfade = None
+                self._auto_stopped = False
+                self._playing = True
+                self._flush_epoch += 1
+            else:
+                if not self._playing and not audibly_playing:
+                    return False
+                audible_f = self._audible_frame_unlocked(queued_seconds)
+                self._cursor_frame = audible_f
+                self._skip_entry_xfade = bool(
+                    sel is not None and self._cursor_frame >= sel.item.start_frame
+                )
+                self._dynamic_xfade = None
+                self._auto_stopped = False
+                self._playing = False
+                self._flush_epoch += 1
+            return self._playing
+
+    def toggle_play_pause(self, queued_seconds: float = 0.0) -> bool:
+        """Toggles play/pause (`Space` key)."""
+        with self._lock:
+            return self.set_playing(
+                not self._is_audibly_playing_unlocked(queued_seconds),
+                queued_seconds=queued_seconds,
+            )
+
+    def toggle_play(self, queued_seconds: float = 0.0) -> bool:
+        """Alias for `toggle_play_pause`."""
+        return self.toggle_play_pause(queued_seconds=queued_seconds)
+
+    def seek(self, seconds: float) -> float:
+        """Seeks to `seconds` (clamped to `[0, total_seconds]`) and bumps `flush_epoch`."""
+        s = float(seconds)
+        with self._lock:
+            if not math.isfinite(s):
+                return self._cursor_frame / float(max(1, self.sample_rate))
+            sel = self._selected_loaded_unlocked()
+            max_f = self._max_seek_frame_unlocked(
+                self._source_mode, sel.item if sel is not None else None
+            )
+            clamped_f = max(0, min(max_f, int(round(s * self.sample_rate))))
+            self._cursor_frame = clamped_f
+            self._dynamic_xfade = None
+            self._auto_stopped = False
+            self._skip_entry_xfade = bool(
+                sel is not None and clamped_f >= sel.item.start_frame
+            )
+            self._flush_epoch += 1
+            return clamped_f / float(max(1, self.sample_rate))
+
+    def seek_delta(
+        self,
+        delta_seconds: float = JUMP_SECONDS,
+        queued_seconds: float = 0.0,
+    ) -> float:
+        """Seeks relative to the audible playhead by `delta_seconds` (`←` / `→`)."""
+        d = float(delta_seconds)
+        with self._lock:
+            if not math.isfinite(d):
+                return self._cursor_frame / float(max(1, self.sample_rate))
+            base_s = self._audible_frame_unlocked(queued_seconds) / float(max(1, self.sample_rate))
+            return self.seek(base_s + d)
+
+    def jump(self, delta_seconds: float = JUMP_SECONDS, queued_seconds: float = 0.0) -> float:
+        """Alias for `seek_delta`."""
+        return self.seek_delta(delta_seconds=delta_seconds, queued_seconds=queued_seconds)
+
+    def begin_scrub(self, seconds: float, queued_seconds: float = 0.0) -> float:
+        with self._lock:
+            if not self._scrubbing:
+                audibly_p = self._is_audibly_playing_unlocked(queued_seconds)
+                self._was_playing_before_scrub = audibly_p
+                if self._playing or audibly_p:
+                    self.set_playing(False, queued_seconds=queued_seconds)
+                self._scrubbing = True
+            return self.seek(seconds)
+
+    def update_scrub(self, seconds: float) -> float:
+        return self.seek(seconds)
+
+    def end_scrub(self) -> bool:
+        with self._lock:
+            was = self._was_playing_before_scrub
+            self._scrubbing = False
+            if was:
+                self.set_playing(True)
+            return self._playing
+
+    # ------------------------------------------------------------------
+    # Sample-Accurate Audio Feeder (`read_audio_frames`)
+    # ------------------------------------------------------------------
+
+    def _read_baseline_f32_padded(self, song_start_frame: int, count: int) -> np.ndarray:
+        out = np.zeros((count, 2), dtype=np.float32)
+        if count <= 0 or song_start_frame >= self.baseline_frames:
+            return out
+        s0 = max(0, int(song_start_frame))
+        avail = min(count - (s0 - song_start_frame), self.baseline_frames - s0)
+        if avail <= 0:
+            return out
+        got = self.baseline_reader.read_stereo_f32(s0, avail)
+        if len(got) > 0:
+            dst_lo = s0 - song_start_frame
+            out[dst_lo : dst_lo + len(got)] = got
+        return out
+
+    def _read_suggestion_window_f32(
+        self,
+        loaded: _LoadedSuggestion,
+        song_start_frame: int,
+        count: int,
+    ) -> np.ndarray:
+        """Reads phase-aligned `clip.wav` stereo float32 for `[song_start_frame, song_start_frame + count)`.
+
+        Applies the ~30 ms end-of-window raised-cosine fade-out when `timing_matches == False`.
+        """
+        out = np.zeros((count, 2), dtype=np.float32)
+        if count <= 0:
+            return out
+        item = loaded.item
+        rel_lo = int(song_start_frame) - item.clip_start_frame
+        rel_hi = rel_lo + int(count)
+        avail_lo = max(0, rel_lo)
+        avail_hi = min(loaded.clip_reader.n_frames, rel_hi)
+        if avail_hi > avail_lo:
+            got = loaded.clip_reader.read_stereo_f32(avail_lo, avail_hi - avail_lo)
+            if len(got) > 0:
+                dst_lo = avail_lo - rel_lo
+                out[dst_lo : dst_lo + len(got)] = got
+
+        if not item.timing_matches:
+            win_end_f = item.effective_end_frame
+            n_fade = min(self._fadeout_frames, max(1, win_end_f - item.start_frame))
+            fade_lo = win_end_f - n_fade
+            s_hi = song_start_frame + count
+            if s_hi > fade_lo:
+                idx = np.arange(song_start_frame, s_hi, dtype=np.int64)
+                past_mask = idx >= win_end_f
+                if np.any(past_mask):
+                    out[past_mask] = 0.0
+                fade_mask = (idx >= fade_lo) & (idx < win_end_f)
+                if np.any(fade_mask):
+                    k_f = (idx[fade_mask] - fade_lo).astype(np.float64)
+                    gain = (0.5 * (1.0 + np.cos(np.pi * (k_f + 1.0) / float(n_fade)))).astype(
+                        np.float32
+                    )
+                    out[fade_mask] *= gain[:, None]
+
+        return out
+
+    def _mix_steady_state_unlocked(
+        self,
+        song_start_frame: int,
+        orig_sub: np.ndarray,
+    ) -> np.ndarray:
+        m = len(orig_sub)
+        if m <= 0:
+            return orig_sub
+        sel = self._selected_loaded_unlocked()
+        if self._source_mode != "suggestion" or sel is None:
+            return orig_sub
+
+        start_f, entry_lo, entry_hi, _win_end_f, exit_lo, exit_hi, splice_hi = (
+            self._splice_bounds_unlocked(sel.item)
+        )
+        s0 = song_start_frame
+        s1 = s0 + m
+        if s1 <= start_f or s0 >= splice_hi:
+            return orig_sub
+
+        ov_lo = max(s0, start_f)
+        ov_hi = min(s1, splice_hi)
+        if ov_hi <= ov_lo:
+            return orig_sub
+
+        n_ov = ov_hi - ov_lo
+        idx = np.arange(ov_lo, ov_hi, dtype=np.int64)
+        w = np.ones(n_ov, dtype=np.float32)
+
+        if entry_hi > entry_lo:
+            mask_in = (idx >= entry_lo) & (idx < entry_hi)
+            if np.any(mask_in):
+                n_in = entry_hi - entry_lo
+                k_in = (idx[mask_in] - entry_lo).astype(np.float64)
+                w[mask_in] = (
+                    0.5 * (1.0 - np.cos(np.pi * (k_in + 1.0) / float(n_in + 1)))
+                ).astype(np.float32)
+
+        if sel.item.timing_matches and exit_hi > exit_lo:
+            mask_out = (idx >= exit_lo) & (idx < exit_hi)
+            if np.any(mask_out):
+                n_out = exit_hi - exit_lo
+                k_out = (idx[mask_out] - exit_lo).astype(np.float64)
+                w[mask_out] = (
+                    0.5 * (1.0 + np.cos(np.pi * (k_out + 1.0) / float(n_out + 1)))
+                ).astype(np.float32)
+
+        sug_ov = self._read_suggestion_window_f32(sel, ov_lo, n_ov)
+        out = orig_sub.copy()
+        rel_lo = ov_lo - s0
+        rel_hi = ov_hi - s0
+        w_col = w[:, None]
+        out[rel_lo:rel_hi] = (1.0 - w_col) * orig_sub[rel_lo:rel_hi] + w_col * sug_ov
+        return out
+
+    def read_audio_frames(self, n_frames: int) -> np.ndarray:
+        """Streams up to `n_frames` of `(got, 2)` float32 stereo audio and advances `cursor_frame`."""
+        n_req = int(n_frames)
+        if n_req <= 0:
+            return np.zeros((0, 2), dtype=np.float32)
+
+        with self._lock:
+            if not self._playing:
+                return np.zeros((0, 2), dtype=np.float32)
+
+            sel = self._selected_loaded_unlocked()
+            f0 = self._cursor_frame
+
+            if (
+                self._source_mode == "suggestion"
+                and sel is not None
+                and not sel.item.timing_matches
+                and f0 < sel.item.effective_end_frame
+            ):
+                stop_frame = sel.item.effective_end_frame
+            else:
+                stop_frame = self.baseline_frames
+
+            if f0 >= stop_frame:
+                self._playing = False
+                self._auto_stopped = True
+                self._dynamic_xfade = None
+                return np.zeros((0, 2), dtype=np.float32)
+
+            count = min(n_req, stop_frame - f0)
+            f1 = f0 + count
+            orig_buf = self._read_baseline_f32_padded(f0, count)
+
+            xf = self._dynamic_xfade
+            if xf is not None and f0 >= xf.end_frame:
+                if f0 - xf.end_frame >= self.sample_rate * 5:
+                    self._dynamic_xfade = None
+                xf = None
+
+            if xf is None:
+                out = self._mix_steady_state_unlocked(f0, orig_buf)
+            else:
+                split = max(0, min(f1, xf.end_frame) - f0)
+                out = np.empty((count, 2), dtype=np.float32)
+                if split > 0:
+                    xf_len = max(1, xf.end_frame - xf.start_frame)
+                    k = np.arange(
+                        f0 - xf.start_frame,
+                        f0 + split - xf.start_frame,
+                        dtype=np.float64,
+                    )
+                    ramp = 0.5 * (1.0 - np.cos(np.pi * (k + 1.0) / float(xf_len + 1)))
+                    w = (xf.start_weight + (xf.end_weight - xf.start_weight) * ramp).astype(
+                        np.float32
+                    )
+                    sug_part = self._read_suggestion_window_f32(xf.loaded, f0, split)
+                    w_col = w[:, None]
+                    out[:split] = (1.0 - w_col) * orig_buf[:split] + w_col * sug_part
+                if split < count:
+                    out[split:] = self._mix_steady_state_unlocked(
+                        f0 + split, orig_buf[split:]
+                    )
+
+            self._cursor_frame = f1
+            if f1 >= stop_frame:
+                self._playing = False
+                self._auto_stopped = True
+
+            return np.ascontiguousarray(out, dtype=np.float32)
+
+    # ------------------------------------------------------------------
+    # Single-Key Atomic Decisions (`y` / `x` / `u`)
+    # ------------------------------------------------------------------
+
+    def set_decision(self, status: str) -> SuggestionItem:
+        """Atomically records `status` (`'accepted'`, `'rejected'`, or `'pending'`) for the selected suggestion."""
+        clean_status = str(status).strip().lower()
+        if clean_status not in VALID_DECISION_STATUSES:
+            raise ValueError(
+                f"invalid decision status {status!r}; "
+                f"valid choices: {', '.join(repr(s) for s in VALID_DECISION_STATUSES)}"
+            )
+
+        with self._lock:
+            sel = self._selected_loaded_unlocked()
+            if sel is None:
+                raise ValueError("no suggestion selected")
+
+            if os.path.isfile(self.target.script_path):
+                self.baseline_sha = compute_file_sha256(self.target.script_path)
+
+            saved = save_decision(
+                suggestions_dir=self.target.suggestions_dir,
+                suggestion_id=sel.item.id,
+                status=clean_status,
+                baseline_sha=self.baseline_sha or None,
+                title=sel.item.title,
+            )
+
+            rec_sha = sel.item.baseline_sha
+            dec_sha = saved.get("baseline_sha")
+            is_stale = bool(
+                self.baseline_sha
+                and (
+                    (rec_sha and rec_sha != self.baseline_sha)
+                    or (dec_sha and dec_sha != self.baseline_sha)
+                )
+            )
+
+            updated_item = SuggestionItem(
+                **{
+                    **sel.item.__dict__,
+                    "status": clean_status,
+                    "decided_at": saved.get("decided_at"),
+                    "stale": is_stale,
+                }
+            )
+            sel.item = updated_item
+            return updated_item
+
+    # ------------------------------------------------------------------
+    # Lazy Trace Caching & Snapshot API for Priority 1.3 GUI
+    # ------------------------------------------------------------------
+
+    def get_orig_trace(self) -> MovementTrace:
+        """Returns the cached baseline `MovementTrace` for `target.script_path`."""
+        cur_sha = self.baseline_sha
+        with self._trace_lock:
+            if self._orig_trace is not None and self._orig_trace_sha == cur_sha:
+                return self._orig_trace
+            if os.path.isfile(self.target.script_path):
+                tr = trace_movement_script(
+                    self.target.script_path,
+                    fallback_duration=self.baseline_duration_seconds,
+                )
+            else:
+                tr = MovementTrace(
+                    script_path=None,
+                    source_lines=(),
+                    statement_spans={},
+                    const_names=(),
+                    func_names=(),
+                    timeline_seconds=self.baseline_duration_seconds,
+                    meter_map=TimelineMeterMap.default(self.baseline_duration_seconds),
+                    sections=(),
+                    stems=(),
+                    duration_seconds=self.baseline_duration_seconds,
+                )
+            self._orig_trace = tr
+            self._orig_trace_sha = cur_sha
+            return tr
+
+    def get_suggestion_trace(self, suggestion_id: Optional[str] = None) -> Optional[MovementTrace]:
+        """Returns the cached `MovementTrace` for `suggestion_id` (or the selected suggestion)."""
+        with self._lock:
+            if suggestion_id is None:
+                target_loaded = self._selected_loaded_unlocked()
+            else:
+                target_loaded = next(
+                    (e for e in self._loaded if e.item.id == suggestion_id),
+                    None,
+                )
+            if target_loaded is None:
+                return None
+            sid = target_loaded.item.id
+            s_path = target_loaded.item.script_path
+            s_mtime = target_loaded.script_mtime
+            s_dur = target_loaded.item.sug_duration_s
+
+        with self._trace_lock:
+            cached = self._sug_traces.get(sid)
+            if cached is not None and cached[0] == s_mtime:
+                return cached[1]
+            tr = _trace_suggestion_script(
+                sug_script_path=s_path,
+                script_dir=self.target.script_dir,
+                sug_id=sid,
+                fallback_duration=s_dur,
+            )
+            self._sug_traces[sid] = (s_mtime, tr)
+            return tr
+
+    def snapshot(self, queued_seconds: float = 0.0) -> SuggestSnapshot:
+        """Returns an atomic `SuggestSnapshot` for rendering one Priority 1.3 UI frame."""
+        q_sec = float(queued_seconds) if math.isfinite(float(queued_seconds)) else 0.0
+        with self._lock:
+            audible_f = self._audible_frame_unlocked(q_sec)
+            sr_f = float(max(1, self.sample_rate))
+            pos_sec = audible_f / sr_f
+            sel_loaded = self._selected_loaded_unlocked()
+            sel_item = sel_loaded.item if sel_loaded is not None else None
+            all_items = tuple(e.item for e in self._loaded)
+            sel_idx = self._selected_index
+            src_mode = self._source_mode
+            scrubbing = self._scrubbing
+            flush_ep = self._flush_epoch
+            playing_ui = self._is_audibly_playing_unlocked(q_sec)
+            max_f = self._max_seek_frame_unlocked(src_mode, sel_item)
+            total_sec = max_f / sr_f
+            base_sec = self.baseline_duration_seconds
+
+            if sel_item is None:
+                in_win = False
+            elif not sel_item.timing_matches and src_mode == "suggestion" and (
+                self._auto_stopped or audible_f > self.baseline_frames
+            ):
+                in_win = sel_item.start_frame <= audible_f <= sel_item.effective_end_frame
+            else:
+                in_win = sel_item.start_frame <= audible_f < sel_item.effective_end_frame
+
+            sug_audible = bool(src_mode == "suggestion" and in_win and sel_item is not None)
+
+        orig_tr = self.get_orig_trace()
+        sug_tr = self.get_suggestion_trace(sel_item.id) if sel_item is not None else None
+        active_tr = sug_tr if (sug_audible and sug_tr is not None) else orig_tr
+
+        pos = active_tr.meter_map.position_at(pos_sec)
+        sec = active_tr.section_at(pos_sec)
+
+        diff_stem_names = sel_item.diff_stems if sel_item is not None else ()
+        stem_by_name = {st.name: st for st in active_tr.stems}
+        diff_stems = tuple(
+            stem_by_name[nm] for nm in diff_stem_names if nm in stem_by_name
+        )
+        diff_stem_states = tuple(st.active_at(pos_sec) for st in diff_stems)
+
+        sug_ls = _copy_line_status(sel_item.line_status) if sel_item is not None else _copy_line_status(None)
+        active_ls = sug_ls if sug_audible else _copy_line_status(_EMPTY_LINE_STATUS)
+
+        diff_txt = sel_item.diff_text if sel_item is not None else ""
+        diff_lns = tuple(diff_txt.splitlines())
+
+        rel_script = os.path.basename(self.target.script_path)
+        mode_tag = (
+            f"{sel_item.id} · SUGGESTION"
+            if (sug_audible and sel_item is not None)
+            else "ORIGINAL"
+        )
+        sec_str = f" [{sec.name}]" if sec is not None else ""
+        agent_ref = (
+            f"{rel_script} [{mode_tag}] · Bar {pos.bar} Beat {format_beat_in_bar(pos)} "
+            f"(beat {pos.beat:.1f}, {format_mmss(pos_sec)}){sec_str}"
+        )
+
+        return SuggestSnapshot(
+            title=self.target.title,
+            script_path=self.target.script_path,
+            baseline_wav=self.baseline_wav,
+            position_seconds=pos_sec,
+            total_seconds=total_sec,
+            baseline_seconds=base_sec,
+            playing=playing_ui,
+            scrubbing=scrubbing,
+            source_mode=src_mode,
+            in_suggestion_window=in_win,
+            suggestion_audible=sug_audible,
+            selected_index=sel_idx,
+            selected=sel_item,
+            suggestions=all_items,
+            position=pos,
+            section=sec,
+            trace=active_tr,
+            orig_trace=orig_tr,
+            sug_trace=sug_tr,
+            diff_stem_names=diff_stem_names,
+            diff_stems=diff_stems,
+            diff_stem_states=diff_stem_states,
+            line_status=active_ls,
+            suggestion_line_status=sug_ls,
+            diff_text=diff_txt,
+            diff_lines=diff_lns,
+            flush_epoch=flush_ep,
+            sample_rate=self.sample_rate,
+            channels=self.channels,
+            format_label=self.format_label,
+            agent_ref=agent_ref,
+        )
 
 
 def run_suggest_app(
