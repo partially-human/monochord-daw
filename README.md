@@ -6,8 +6,12 @@ Put MIDI, audio, or samples in a project folder and describe the music you want.
 
 ## Music made with Monochord
 
-- [Risonanze - Romantic Preludes in Pure Harmonics](https://youtu.be/7-rWJeCX1EI)
-- [The Eleventh Harmonic](https://youtu.be/W4xdPdbZ9-g)
+These releases were composed by AI agents (an LLM) writing Monochord scripts, under the direction of the project's author, who wrote the briefs, listened to every render, gave revision notes and chose the final takes. Monochord doesn't use generative audio models. The engine is a NumPy synthesiser plus a sampler for openly licensed samples, and given the same script and sample library it renders identical audio every time.
+
+- *Risonanze: Romantic Preludes in Pure Harmonics*: [YouTube](https://youtu.be/7-rWJeCX1EI) · [scripts](https://github.com/partially-human/monochord-pub-projects/tree/main/preludes-spectral)
+- *The Eleventh Harmonic*: [YouTube](https://youtu.be/W4xdPdbZ9-g) · [scripts](https://github.com/partially-human/monochord-pub-projects/tree/main/eleventh-harmonic) (includes the author's own vocals)
+
+Full composition scripts live in [`monochord-pub-projects`](https://github.com/partially-human/monochord-pub-projects) and render out of the box with Monochord's built-in synthesisers (with instructions to reconstruct the open-licensed sample packs).
 
 ## Install
 
@@ -34,19 +38,22 @@ monochord inspect --json                                           # inspect pro
 monochord check song.py --audio --json                             # dry run: errors, warnings, levels
 monochord render song.py -o render/song.wav --stems render/stems --json
 monochord api                                                      # exact DSL reference
-monochord guide [topic]                                            # sounds, expressive, groove, theory, sounddesign, midi, suite
+monochord guide [topic]                                            # sounds, expressive, groove, theory, sounddesign, midi, suite, suggest
 ```
 
-## Listen and review (`monochord play`)
+## Listen and review (`monochord play` & `monochord suggest`)
 
 ```bash
 monochord play               # open interactive player for this project (or a suite / WAV / MP3)
 monochord play --windowed    # open in a resizable window instead of full-screen
+monochord suggest            # review and A/B agent-proposed 10-20 s passage changes
 ```
 
 `monochord play` displays a live log-frequency spectrogram alongside scrolling, syntax-highlighted code for each stem, tracks bar, beat, BPM, and section, lets you A/B previous renders in `render/` (`1–9`), and copies the exact `script · Bar · Beat · stem:line` reference (`c` or click) to paste straight back to your agent.
 
-*(Optional system libraries for `monochord play`: `SDL2`, `Cairo`, and `Pango`. Headless rendering only needs `numpy`.)*
+`monochord suggest` lets the agent propose local `10–20 s` changes in `_suggestions/` without touching `song.py` or `render/song.wav`. Open the player to audition each proposal spliced seamlessly into the full song (`Enter` plays with 3 s pre-roll, `Tab` flips original/suggestion on the fly, `y`/`x` marks accepted or rejected), then tell your agent to *"implement the approved suggestions"*.
+
+*(Optional system libraries for `monochord play` and `monochord suggest`: `SDL2`, `Cairo`, and `Pango`. Headless rendering only needs `numpy`.)*
 
 ## Example (`song.py`)
 
@@ -81,7 +88,7 @@ with run_track("render/song.wav", play_after=False):
 - **12 synths & 17 effects** — `sine`, `saw`, `square`/`pulse`, `tri`, `dsaw`, `fm`, `additive`/`modal`, `piano`, `pluck`, `formant`, `noise`, `pink_noise`; beat-timed ADSR, filter/FM/breakpoint envelopes, slides, vibrato, and shared send/insert buses.
 - **Samples & MIDI** — bundled drum kit, multi-sample instruments (`sample_instrument`) with velocity layers, looping, and release tails, plus MIDI import and microtonal MIDI export.
 - **Timing & phrasing** — groove/swing, tempo maps, dynamics, `Voice` legato lines, chords, scales, and microtones.
-- **Tools** — `monochord play` (interactive player), `monochord audition` (synth/recipe browser), `monochord compare` (reference audio analysis), `monochord stitch` (multi-movement suites), and automatic `_backups/` versioning on render.
+- **Tools** — `monochord play` (interactive player), `monochord suggest` (interactive A/B suggestion review), `monochord audition` (synth/recipe browser), `monochord compare` (reference audio analysis), `monochord stitch` (multi-movement suites), and automatic `_backups/` versioning on render.
 
 ## Development
 
