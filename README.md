@@ -6,12 +6,10 @@ Put MIDI, audio, or samples in a project folder and describe the music you want.
 
 ## Music made with Monochord
 
-These releases were composed by AI agents (an LLM) writing Monochord scripts, under the direction of the project's author, who wrote the briefs, listened to every render, gave revision notes and chose the final takes. Monochord doesn't use generative audio models. The engine is a NumPy synthesiser plus a sampler for openly licensed samples, and given the same script and sample library it renders identical audio every time.
+These releases were composed by AI agents (an LLM) writing Monochord scripts, under the direction of the project's author. Monochord doesn't use generative audio models. The engine is a NumPy synthesiser plus a sampler for openly licensed samples, and given the same script and sample library it renders identical audio every time.
 
 - *Risonanze: Romantic Preludes in Pure Harmonics*: [YouTube](https://youtu.be/7-rWJeCX1EI) · [scripts](https://github.com/partially-human/monochord-pub-projects/tree/main/preludes-spectral)
-- *The Eleventh Harmonic*: [YouTube](https://youtu.be/W4xdPdbZ9-g) · [scripts](https://github.com/partially-human/monochord-pub-projects/tree/main/eleventh-harmonic) (includes the author's own vocals)
-
-Full composition scripts live in [`monochord-pub-projects`](https://github.com/partially-human/monochord-pub-projects) and render out of the box with Monochord's built-in synthesisers (with instructions to reconstruct the open-licensed sample packs).
+- *The Eleventh Harmonic*: [YouTube](https://youtu.be/W4xdPdbZ9-g) · [scripts](https://github.com/partially-human/monochord-pub-projects/tree/main/eleventh-harmonic)
 
 ## Install
 
